@@ -1,0 +1,32 @@
+[workspace]
+members = ["crates/rustle-core", "crates/rustle-mcp"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+repository = "https://github.com/Russ256/Rustle"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+rustle-core = { path = "crates/rustle-core" }
+# rust-analyzer's parser makes no stability promise between releases, so it is
+# pinned exactly and only used from rustle-core/src/parse.rs.
+ra_ap_syntax = "=0.0.374"
+anyhow = "1"
+cargo_metadata = "0.23.1"
+clap = { version = "4.6", features = ["derive"] }
+ignore = "0.4.35"
+rayon = "1.12"
+rmcp = { version = "3.17.1", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "io-std"] }
+
+[profile.release]
+lto = "thin"
+strip = true
