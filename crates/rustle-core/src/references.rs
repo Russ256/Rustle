@@ -1,0 +1,683 @@
+//! `find_references`: name matches, narrowed by what the surrounding source proves.
+//!
+//! Types are not inferred, so `x.lock()` cannot be tied to one `lock` method. Such uses
+//! are reported as possible. Uses that provably mean something else are dropped.
+
+use std::{collections::BTreeMap, fmt::Write};
+
+use rayon::prelude::*;
+
+use crate::{
+    engine::Engine,
+    index::{FileId, ModId, Owner, Res, SymId},
+    lookup::Found,
+    parse::{self, LineIndex},
+    query::clip,
+    symbol::*,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Certainty {
+    Confirmed,
+    Possible,
+}
+
+struct Use {
+    file: FileId,
+    line: usize,
+    certainty: Certainty,
+    /// The item the use is in.
+    inside: Option<SymId>,
+    module: ModId,
+    text: String,
+}
+
+/// What is being looked for.
+struct Target {
+    name: String,
+    symbols: Vec<SymId>,
+    /// Path of the type or trait it belongs to, for methods, fields and variants.
+    owner: Option<String>,
+    shape: Shape,
+    vis: Vis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Free,
+    Method { in_trait: bool },
+    AssocValue,
+    Field,
+    Variant,
+    Macro,
+}
+
+enum Verdict {
+    Yes,
+    Maybe,
+    No,
+}
+
+impl Engine {
+    pub fn references(&self, query: &str, limit: usize) -> String {
+        let mut out = String::new();
+        let index = &self.index;
+        let target = match self.find(query) {
+            Found::Symbols(mut ids) => {
+                // `log` and `log!` can share a path. Without the `!`, it is not the macro.
+                let is_macro = |id: &SymId| index.symbols[*id].item.kind == Kind::Macro;
+                if ids.iter().any(|id| !is_macro(id)) {
+                    ids.retain(|id| !is_macro(id));
+                }
+                let symbol = &index.symbols[ids[0]];
+                let shape = match (symbol.item.kind, symbol.owner) {
+                    (Kind::Macro, _) => Shape::Macro,
+                    (_, Owner::None) => Shape::Free,
+                    (Kind::Fn, owner) => Shape::Method {
+                        in_trait: matches!(owner, Owner::Trait(_))
+                            || index.trait_text(ids[0]).is_some(),
+                    },
+                    _ => Shape::AssocValue,
+                };
+                Target {
+                    name: symbol.item.name.clone(),
+                    owner: index.owner_path(ids[0]).map(str::to_string),
+                    symbols: ids,
+                    shape,
+                    vis: match (symbol.item.kind, symbol.item.vis) {
+                        // Textual scope reaches further than the module.
+                        (Kind::Macro, Vis::Private) => Vis::Restricted,
+                        (_, vis) => vis,
+                    },
+                }
+            }
+            Found::Member(id, member) => {
+                let member = &index.symbols[id].item.members[member];
+                Target {
+                    name: member.name.clone(),
+                    symbols: vec![id],
+                    owner: Some(index.symbols[id].path.clone()),
+                    shape: if member.is_variant {
+                        Shape::Variant
+                    } else {
+                        Shape::Field
+                    },
+                    vis: member.vis,
+                }
+            }
+            Found::Module(module) => {
+                let _ = writeln!(
+                    out,
+                    "{} is a module. Ask about an item in it, or use outline.",
+                    index.modules[module].path
+                );
+                return self.finish(out);
+            }
+            Found::Ambiguous(ids) => {
+                self.write_candidates(&mut out, query, &ids);
+                return self.finish(out);
+            }
+            Found::Nothing(ids) => {
+                self.write_nothing(&mut out, query, &ids);
+                return self.finish(out);
+            }
+        };
+        let packages = self.ws.reachable_packages();
+        let home = index.symbols[target.symbols[0]].module;
+        let home_package = self.ws.crates[index.modules[home].crate_index].package;
+        let mut uses: Vec<Use> = (0..index.files.len())
+            .into_par_iter()
+            .filter(|file| {
+                let from = index.modules[index.files[*file].module].crate_index;
+                packages[self.ws.crates[from].package].contains(&home_package)
+            })
+            .flat_map_iter(|file| self.uses_in_file(file, &target))
+            .collect();
+        // Several uses on one line read as one.
+        uses.sort_by_key(|u| (u.file, u.line, u.certainty));
+        uses.dedup_by_key(|u| (u.file, u.line));
+        self.write_uses(&mut out, &target, uses, limit.max(1));
+        self.finish(out)
+    }
+
+    fn write_uses(&self, out: &mut String, target: &Target, uses: Vec<Use>, limit: usize) {
+        let index = &self.index;
+        let title = match target.shape {
+            Shape::Field | Shape::Variant => {
+                format!("{}::{}", index.symbols[target.symbols[0]].path, target.name)
+            }
+            _ => index.display(target.symbols[0]),
+        };
+        let confirmed = uses
+            .iter()
+            .filter(|u| u.certainty == Certainty::Confirmed)
+            .count();
+        let possible = uses.len() - confirmed;
+        if uses.is_empty() {
+            let _ = writeln!(
+                out,
+                "No uses of {title} found. Uses in macro-generated code are not visible."
+            );
+            return;
+        }
+        let _ = writeln!(
+            out,
+            "{title}: {} use{}",
+            uses.len(),
+            if uses.len() == 1 { "" } else { "s" }
+        );
+        if possible > 0 {
+            let same = index.by_name.get(&target.name).map_or(0, Vec::len);
+            let others = same.saturating_sub(target.symbols.len());
+            let _ = write!(
+                out,
+                "{confirmed} certain. {possible} marked ? match by name only",
+            );
+            if others > 0 {
+                let _ = write!(
+                    out,
+                    "; {others} other items here are also called `{}`",
+                    target.name
+                );
+            }
+            out.push_str(".\n");
+        }
+        let is_test = |u: &Use| {
+            u.inside.map_or_else(
+                || {
+                    index.modules[u.module]
+                        .items
+                        .first()
+                        .is_some_and(|i| index.is_test(&self.ws, *i))
+                },
+                |id| index.is_test(&self.ws, id),
+            )
+        };
+        // Certain uses first, then real code before tests; grouped by the item they are in.
+        let mut groups: BTreeMap<_, Vec<&Use>> = BTreeMap::new();
+        for u in &uses {
+            groups
+                .entry((u.file, u.module, u.inside))
+                .or_default()
+                .push(u);
+        }
+        let mut groups: Vec<_> = groups.into_values().collect();
+        let home = index.modules[index.symbols[target.symbols[0]].module].root;
+        groups.sort_by_key(|g| {
+            let elsewhere = index.modules[g[0].module].root != home;
+            let certainty = g.iter().map(|u| u.certainty).min();
+            (is_test(g[0]), certainty, elsewhere, g[0].file, g[0].line)
+        });
+        let mut shown = 0;
+        for group in groups {
+            if shown >= limit {
+                break;
+            }
+            let first = group[0];
+            let name = match first.inside {
+                Some(id) => format!("{} {}", index.symbols[id].item.kind, index.display(id)),
+                None => format!("mod {}", index.modules[first.module].path),
+            };
+            let test = if is_test(first) { "  [test]" } else { "" };
+            let _ = writeln!(out, "{name}  {}{test}", index.files[first.file].shown);
+            for u in group.iter().take(limit - shown) {
+                let mark = if u.certainty == Certainty::Possible {
+                    '?'
+                } else {
+                    ' '
+                };
+                let _ = writeln!(out, "{:>5}{mark} {}", u.line, clip(&u.text));
+                shown += 1;
+            }
+        }
+        if uses.len() > shown {
+            let _ = writeln!(
+                out,
+                "{} more; raise `limit` to see them.",
+                uses.len() - shown
+            );
+        }
+    }
+
+    fn uses_in_file(&self, file: FileId, target: &Target) -> Vec<Use> {
+        let f = &self.index.files[file];
+        let Ok(text) = std::fs::read_to_string(&f.path) else {
+            return vec![];
+        };
+        // Most files can be ruled out without parsing them.
+        if !text.contains(target.name.as_str()) {
+            return vec![];
+        }
+        let tokens = parse::tokens(&text, &f.edition);
+        let mut lines = None;
+        let mut out = Vec::new();
+        for (i, token) in tokens.iter().enumerate() {
+            if token.kind != TokenKind::Word || token.text != target.name {
+                continue;
+            }
+            let module = self.index.module_at(file, token.offset);
+            let home = self.index.symbols[target.symbols[0]].module;
+            if !self.is_visible(target.vis, home, module) {
+                continue;
+            }
+            let certainty = match self.judge(&tokens, i, module, target) {
+                Verdict::Yes => Certainty::Confirmed,
+                Verdict::Maybe => Certainty::Possible,
+                Verdict::No => continue,
+            };
+            let line = lines
+                .get_or_insert_with(|| LineIndex::new(&text))
+                .line(token.offset);
+            let start = text[..token.offset].rfind('\n').map_or(0, |n| n + 1);
+            let end = text[token.offset..]
+                .find('\n')
+                .map_or(text.len(), |n| token.offset + n);
+            out.push(Use {
+                file,
+                line,
+                certainty,
+                inside: self.item_at(module, token.offset),
+                module,
+                text: text[start..end].trim().to_string(),
+            });
+        }
+        out
+    }
+
+    /// Innermost item, other than a module, containing `offset`.
+    fn item_at(&self, module: ModId, offset: usize) -> Option<SymId> {
+        let m = &self.index.modules[module];
+        for i in &m.impls {
+            let block = &self.index.impls[*i];
+            if block.block.span.contains(offset) {
+                return block
+                    .items
+                    .iter()
+                    .copied()
+                    .find(|id| self.index.symbols[*id].item.span.contains(offset));
+            }
+        }
+        let item = m.items.iter().copied().find(|id| {
+            let item = &self.index.symbols[*id].item;
+            item.kind != Kind::Mod && item.span.contains(offset)
+        })?;
+        // Trait items are stored right after their trait.
+        let count = self.index.symbols[item].item.assoc.len();
+        let inner =
+            (item + 1..=item + count).find(|id| self.index.symbols[*id].item.span.contains(offset));
+        Some(inner.unwrap_or(item))
+    }
+
+    /// Type that `Self` means at `offset`.
+    fn self_type(&self, module: ModId, offset: usize) -> Option<&str> {
+        let m = &self.index.modules[module];
+        let in_impl = m.impls.iter().map(|i| &self.index.impls[*i]);
+        if let Some(block) = in_impl.into_iter().find(|i| i.block.span.contains(offset)) {
+            return Some(&block.type_path);
+        }
+        m.items
+            .iter()
+            .map(|id| &self.index.symbols[*id])
+            .find(|s| s.item.kind.is_type() && s.item.span.contains(offset))
+            .map(|s| s.path.as_str())
+    }
+
+    fn judge(&self, tokens: &[Token<'_>], i: usize, module: ModId, target: &Target) -> Verdict {
+        let text = |at: Option<usize>| at.and_then(|at| tokens.get(at)).map_or("", |t| t.text);
+        let previous = text(i.checked_sub(1));
+        let next = text(Some(i + 1));
+
+        // Definitions and bindings.
+        let defines = matches!(
+            previous,
+            "fn" | "struct"
+                | "enum"
+                | "union"
+                | "trait"
+                | "type"
+                | "mod"
+                | "let"
+                | "const"
+                | "static"
+        ) || (previous == "mut" && text(i.checked_sub(2)) != "&")
+            || (previous == "!" && text(i.checked_sub(2)) == "macro_rules");
+        if defines {
+            return Verdict::No;
+        }
+        let is_macro = next == "!";
+        let use_span = self.index.modules[module]
+            .use_spans
+            .iter()
+            .any(|s| s.contains(tokens[i].offset));
+        let is_field_access = previous == ".";
+
+        match target.shape {
+            Shape::Macro => {
+                if !(is_macro || use_span || previous == "::") {
+                    return Verdict::No;
+                }
+            }
+            _ if is_macro => return Verdict::No,
+            // `name: value` names a field; `name: Type` binds a parameter.
+            Shape::Field => {
+                if is_field_access && next != "(" && next != "::" {
+                    return self.judge_self_access(tokens, i, module, target);
+                }
+                let owner = target.owner.as_deref();
+                if next == ":" && matches!(previous, "{" | ",") {
+                    return match self.literal_type(tokens, i, module) {
+                        Some(ty) if Some(ty.as_str()) == owner => Verdict::Yes,
+                        _ => Verdict::No,
+                    };
+                }
+                return Verdict::No;
+            }
+            _ if next == ":" => return Verdict::No,
+            Shape::Method { .. } if is_field_access => {
+                // `x.lock` without a call is a field.
+                if next != "(" && next != "::" {
+                    return Verdict::No;
+                }
+                return self.judge_self_access(tokens, i, module, target);
+            }
+            _ if is_field_access => return Verdict::No,
+            _ => {}
+        }
+
+        let path = if use_span {
+            use_path(tokens, i)
+        } else {
+            plain_path(tokens, i)
+        };
+        let Some(path) = path else {
+            // `<T as Trait>::name`, or a path cut off by something unusual.
+            return match target.shape {
+                Shape::Free | Shape::Macro => Verdict::No,
+                _ => Verdict::Maybe,
+            };
+        };
+
+        if matches!(target.shape, Shape::Free | Shape::Macro) {
+            let found = self.index.resolve(module, &path);
+            if found.rest == 0 && !found.hits.is_empty() {
+                let hit = found
+                    .hits
+                    .iter()
+                    .any(|h| matches!(h, Res::Sym(id) if target.symbols.contains(id)));
+                return if hit { Verdict::Yes } else { Verdict::No };
+            }
+            if found.rest > 0 {
+                // An associated item of something in the workspace.
+                return Verdict::No;
+            }
+            if target.shape == Shape::Macro {
+                let visible = self.index.macros_in_crate(module, &target.name);
+                let hit = path.len() == 1 && visible.iter().any(|id| target.symbols.contains(id));
+                return if hit { Verdict::Yes } else { Verdict::Maybe };
+            }
+            // Lowercase and not called: almost always a local variable.
+            let kind = self.index.symbols[target.symbols[0]].item.kind;
+            if path.len() == 1 && kind == Kind::Fn && next != "(" {
+                return Verdict::No;
+            }
+            return Verdict::Maybe;
+        }
+
+        // Associated items need a qualifier: `Mutex::lock`, `Self::lock`.
+        if path.len() < 2 {
+            let imported = target.shape == Shape::Variant
+                && self.has_variant_glob(module, target.owner.as_deref());
+            return if imported {
+                Verdict::Maybe
+            } else {
+                Verdict::No
+            };
+        }
+        let qualifier = &path[..path.len() - 1];
+        let owner = target.owner.as_deref().unwrap_or("");
+        let in_trait = matches!(target.shape, Shape::Method { in_trait: true });
+        let ty = if qualifier == ["Self"] {
+            self.self_type(module, tokens[i].offset).map(str::to_string)
+        } else {
+            let found = self.index.resolve(module, qualifier);
+            if found.hits.contains(&Res::External) {
+                // Traits can be implemented for outside types.
+                return if in_trait {
+                    Verdict::Maybe
+                } else {
+                    Verdict::No
+                };
+            }
+            if found.rest > 0 || found.hits.iter().any(|h| matches!(h, Res::Mod(_))) {
+                return Verdict::No;
+            }
+            let mut types = found.hits.iter().filter_map(|h| match h {
+                Res::Sym(id) => Some(*id),
+                _ => None,
+            });
+            types.next().map(|id| {
+                if self.index.symbols[id].path == owner {
+                    owner.to_string()
+                } else {
+                    self.index.follow_alias(id)
+                }
+            })
+        };
+        match ty {
+            Some(ty) if ty == owner => Verdict::Yes,
+            Some(_) if in_trait => Verdict::Maybe,
+            Some(_) => Verdict::No,
+            // A type parameter, a prelude type, or something a macro made.
+            None if in_trait => Verdict::Maybe,
+            None => {
+                let name = qualifier.last().map_or("", String::as_str);
+                let same = owner.rsplit("::").next() == Some(name);
+                if same { Verdict::Maybe } else { Verdict::No }
+            }
+        }
+    }
+
+    /// `receiver.name`. Only `self` has a type that is known without inference.
+    fn judge_self_access(
+        &self,
+        tokens: &[Token<'_>],
+        i: usize,
+        module: ModId,
+        target: &Target,
+    ) -> Verdict {
+        let on_self = i >= 2
+            && tokens[i - 2].text == "self"
+            && (i < 3 || !matches!(tokens[i - 3].text, "." | "::"));
+        if !on_self {
+            return Verdict::Maybe;
+        }
+        let Some(ty) = self.self_type(module, tokens[i].offset) else {
+            return Verdict::Maybe;
+        };
+        if Some(ty) == target.owner.as_deref() {
+            return Verdict::Yes;
+        }
+        // Another type with its own item of this name.
+        let own = self
+            .index
+            .by_path
+            .contains_key(&format!("{ty}::{}", target.name));
+        let own_field = self.index.by_path.get(ty).into_iter().flatten().any(|id| {
+            self.index.symbols[*id]
+                .item
+                .members
+                .iter()
+                .any(|m| m.name == target.name)
+        });
+        let is_field = target.shape == Shape::Field;
+        if (is_field && own_field) || (!is_field && own) {
+            Verdict::No
+        } else {
+            Verdict::Maybe
+        }
+    }
+
+    /// Whether an item with visibility `vis`, defined in `home`, can be named in `from`.
+    fn is_visible(&self, vis: Vis, home: ModId, from: ModId) -> bool {
+        let modules = &self.index.modules;
+        match vis {
+            Vis::Public => true,
+            Vis::Restricted => modules[home].root == modules[from].root,
+            Vis::Private => {
+                // `macro_rules!` and files outside the module tree do not follow this rule.
+                let linked = self.index.files[modules[from].file].linked;
+                !linked
+                    || std::iter::successors(Some(from), |m| modules[*m].parent).any(|m| m == home)
+            }
+        }
+    }
+
+    fn has_variant_glob(&self, module: ModId, owner: Option<&str>) -> bool {
+        let uses = self.index.modules[module].uses.iter();
+        uses.filter(|u| u.glob || u.path.len() > 1).any(|u| {
+            let path = if u.glob { &u.path[..] } else { &u.path[..u.path.len() - 1] };
+            let found = self.index.resolve(module, path);
+            found.rest == 0
+                && found.hits.iter().any(|h| {
+                    matches!(h, Res::Sym(id) if Some(self.index.symbols[*id].path.as_str()) == owner)
+                })
+        })
+    }
+
+    /// Type named before the `{` that encloses `Type { name: … }`.
+    fn literal_type(&self, tokens: &[Token<'_>], i: usize, module: ModId) -> Option<String> {
+        let open = enclosing_brace(tokens, i)?;
+        let mut last = open.checked_sub(1)?;
+        if tokens[last].text == ">" {
+            last = skip_angles(tokens, last)?.checked_sub(1)?;
+            if tokens[last].text == "::" {
+                last = last.checked_sub(1)?;
+            }
+        }
+        if tokens[last].kind != TokenKind::Word {
+            return None;
+        }
+        // `struct Foo { name: T }` declares the field.
+        let path = plain_path(tokens, last)?;
+        let before = last
+            .checked_sub(1 + 2 * (path.len() - 1))
+            .map(|b| tokens[b].text);
+        if matches!(before, Some("struct" | "union" | "enum")) {
+            return None;
+        }
+        if path == ["Self"] {
+            return self.self_type(module, tokens[i].offset).map(str::to_string);
+        }
+        let found = self.index.resolve(module, &path);
+        found.hits.iter().find_map(|h| match h {
+            Res::Sym(id) if found.rest == 0 => Some(self.index.symbols[*id].path.clone()),
+            _ => None,
+        })
+    }
+}
+
+/// Segments of the path ending at token `i`, or `None` when its start is not a plain name.
+fn plain_path(tokens: &[Token<'_>], i: usize) -> Option<Vec<String>> {
+    let mut out = vec![tokens[i].text.to_string()];
+    let mut at = i;
+    while at >= 1 && tokens[at - 1].text == "::" {
+        let Some(mut before) = at.checked_sub(2) else {
+            out.push(String::new());
+            break;
+        };
+        // `Vec::<T>::new` and `Vec<T>::new`
+        if tokens[before].text == ">" {
+            before = skip_angles(tokens, before)?.checked_sub(1)?;
+            if tokens[before].text == "::" {
+                before = before.checked_sub(1)?;
+            }
+            if tokens[before].kind != TokenKind::Word {
+                return None;
+            }
+        }
+        // `return ::a::b` and `(::a::b)` start at the root.
+        let word = tokens[before];
+        if word.kind != TokenKind::Word
+            || matches!(
+                word.text,
+                "return" | "in" | "as" | "use" | "pub" | "impl" | "for" | "dyn"
+            )
+        {
+            out.push(String::new());
+            break;
+        }
+        out.push(word.text.to_string());
+        at = before;
+    }
+    out.reverse();
+    Some(out)
+}
+
+/// Like `plain_path`, but follows `use a::{b::{name}}` outwards.
+fn use_path(tokens: &[Token<'_>], i: usize) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    // `use a::b as name` binds a new name.
+    if i >= 1 && tokens[i - 1].text == "as" {
+        return None;
+    }
+    let mut at = i;
+    loop {
+        out.push(tokens[at].text.to_string());
+        let mut before = at.checked_sub(1)?;
+        if tokens[before].text != "::" {
+            if !matches!(tokens[before].text, "{" | ",") {
+                break;
+            }
+            before = enclosing_brace(tokens, at)?.checked_sub(1)?;
+            if tokens[before].text != "::" {
+                break;
+            }
+        }
+        match before.checked_sub(1) {
+            Some(b) if tokens[b].kind == TokenKind::Word && tokens[b].text != "use" => at = b,
+            _ => {
+                out.push(String::new());
+                break;
+            }
+        }
+    }
+    out.reverse();
+    if out.len() > 1 && out.last().is_some_and(|s| s == "self") {
+        out.pop();
+    }
+    Some(out)
+}
+
+/// Index of the `<` matching the `>` at `close`.
+fn skip_angles(tokens: &[Token<'_>], close: usize) -> Option<usize> {
+    let mut depth = 0;
+    for at in (0..=close).rev() {
+        match tokens[at].text {
+            ">" => depth += 1,
+            "<" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            ";" | "{" | "}" => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Index of the innermost `{` still open at `i`.
+fn enclosing_brace(tokens: &[Token<'_>], i: usize) -> Option<usize> {
+    let mut depth = 0;
+    for at in (0..i).rev() {
+        match tokens[at].text {
+            "}" | ")" | "]" => depth += 1,
+            "{" | "(" | "[" if depth > 0 => depth -= 1,
+            "{" => return Some(at),
+            "(" | "[" => return None,
+            _ => {}
+        }
+    }
+    None
+}
