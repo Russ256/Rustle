@@ -48,12 +48,8 @@ To find or read Rust code, use the rustle tools (search_symbols, get_symbols) be
    cargo install --locked --root /usr/local --git https://github.com/Russ256/Rustle rustle-mcp || true
    ```
 
-Two limits to know about:
-
-- Step 2 needs this repository to be public. While it is private, a setup script can only
-  reach it in sessions that start with this repository.
-- Threads in a Claude project, and sessions with several repositories, do not load
-  `.mcp.json`. The command line below still works there.
+Threads in a Claude project, and sessions with several repositories, do not load `.mcp.json`.
+The command line below still works there.
 
 ## Command line
 
