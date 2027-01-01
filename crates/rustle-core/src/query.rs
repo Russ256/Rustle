@@ -1,10 +1,14 @@
 //! `search`, `get` and `outline`, rendered as compact text.
 
-use std::{collections::HashMap, fmt::Write, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    path::Path,
+};
 
 use crate::{
     engine::Engine,
-    index::{FileId, ImplId, ModId, Owner, SymId},
+    index::{FileId, Impl, ImplId, ModId, Owner, SymId},
     lookup::Found,
     symbol::*,
     words::Query,
@@ -15,6 +19,7 @@ use crate::{
 const MAX_ITEM_BYTES: usize = 24_000;
 /// Total size of one answer. Clients reject or truncate much larger ones.
 const MAX_ANSWER_BYTES: usize = 60_000;
+const MAX_IMPLEMENTORS: usize = 40;
 const MAX_SIGNATURE_CHARS: usize = 300;
 /// A search shows the source of its one clear match, unless the source is longer than this.
 const MAX_SEARCH_SOURCE_BYTES: usize = 4_000;
@@ -763,24 +768,7 @@ impl Engine {
                     self.write_line(out, other, extra, 4, Detail::Full);
                 }
             }
-            let mut types: Vec<&str> = self
-                .index
-                .impls
-                .iter()
-                .filter(|i| i.trait_path.as_deref() == Some(&symbol.path) && !i.block.is_test)
-                .map(|i| i.block.self_text.as_str())
-                .collect();
-            types.sort_unstable();
-            types.dedup();
-            if !types.is_empty() {
-                let shown = types
-                    .iter()
-                    .take(40)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let _ = writeln!(out, "Implemented by {} types: {shown}", types.len());
-            }
+            self.write_implementors(out, id);
         }
         let impls = self
             .index
@@ -794,6 +782,48 @@ impl Engine {
             .filter(|i| is_test || !self.index.impls[*i].block.is_test)
             .collect();
         self.write_impls(out, &impls, include_private);
+    }
+
+    /// Lists the types that implement a trait, by file, each with the line of its impl.
+    fn write_implementors(&self, out: &mut String, id: SymId) {
+        let path = self.index.symbols[id].path.as_str();
+        let mut impls: Vec<&Impl> = self.index.impls.iter().collect();
+        impls.retain(|i| i.trait_path.as_deref() == Some(path));
+        // For a trait in test code, its types there are what matters.
+        let all = self.index.is_test(&self.ws, id);
+        let is_extra = |i: &Impl| !all && i.block.is_test;
+        // Tests last, so that a type with impls in both counts as real code.
+        impls.sort_by_key(|i| {
+            let file = &self.index.files[i.file].shown;
+            (is_extra(i), file, i.block.line)
+        });
+        // A type can implement a generic trait many times. Different types can share a name.
+        let mut seen = HashSet::new();
+        impls.retain(|i| seen.insert((&i.type_path, &i.block.self_text)));
+        let (tests, impls): (Vec<_>, Vec<_>) = impls.into_iter().partition(|i| is_extra(i));
+        if !impls.is_empty() {
+            let _ = writeln!(out, "Implemented by {} types:", impls.len());
+        }
+        let shown = &impls[..impls.len().min(MAX_IMPLEMENTORS)];
+        for group in shown.chunk_by(|a, b| a.file == b.file) {
+            let types: Vec<String> = group
+                .iter()
+                .map(|i| format!("{} {}", i.block.line, i.block.self_text))
+                .collect();
+            let file = &self.index.files[group[0].file].shown;
+            let _ = writeln!(out, "{file}: {}", types.join(", "));
+        }
+        if impls.len() > shown.len() {
+            let _ = writeln!(out, "{} more.", impls.len() - shown.len());
+        }
+        if !tests.is_empty() {
+            let more = if impls.is_empty() {
+                "Implemented by"
+            } else {
+                "And by"
+            };
+            let _ = writeln!(out, "{more} {} types in tests.", tests.len());
+        }
     }
 
     fn write_impls(&self, out: &mut String, impls: &[ImplId], include_private: bool) {
