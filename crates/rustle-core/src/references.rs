@@ -213,24 +213,43 @@ impl Engine {
             (is_test(g[0]), certainty, elsewhere, g[0].file, g[0].line)
         });
         let mut shown = 0;
+        let mut heading = None;
         for group in groups {
             if shown >= limit {
                 break;
             }
             let first = group[0];
-            let name = match first.inside {
-                Some(id) => format!("{} {}", index.symbols[id].item.kind, index.display(id)),
-                None => format!("mod {}", index.modules[first.module].path),
-            };
-            let test = if is_test(first) { "  [test]" } else { "" };
-            let _ = writeln!(out, "{name}  {}{test}", index.files[first.file].shown);
+            // The file and module are named once, above all that follows from there.
+            let module = &index.modules[first.module].path;
+            let here = (first.file, first.module, is_test(first));
+            if heading.replace(here) != Some(here) {
+                let test = if here.2 { "  [test]" } else { "" };
+                let file = &index.files[first.file].shown;
+                let _ = writeln!(out, "{file}  mod {module}{test}");
+            }
+            let mut indent = "";
+            if let Some(id) = first.inside {
+                let name = index.display(id);
+                // `<demo::Mutex as Debug>::fmt` becomes `<Mutex as Debug>::fmt`.
+                let (open, path) = match name.strip_prefix('<') {
+                    Some(path) => ("<", path),
+                    None => ("", name.as_str()),
+                };
+                let local = path
+                    .strip_prefix(module.as_str())
+                    .and_then(|p| p.strip_prefix("::"))
+                    .unwrap_or(path);
+                let kind = index.symbols[id].item.kind;
+                let _ = writeln!(out, "{kind} {open}{local}");
+                indent = "  ";
+            }
             for u in group.iter().take(limit - shown) {
                 let mark = if u.certainty == Certainty::Possible {
-                    '?'
+                    "?"
                 } else {
-                    ' '
+                    ""
                 };
-                let _ = writeln!(out, "{:>5}{mark} {}", u.line, clip(&u.text));
+                let _ = writeln!(out, "{indent}{}{mark} {}", u.line, clip(&u.text));
                 shown += 1;
             }
         }

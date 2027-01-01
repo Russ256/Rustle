@@ -11,6 +11,8 @@ For example, `Mutex::lock` in tokio is about 2 KB with its docs, and `mutex.rs` 
 | `outline` | What is in this module, file or type? |
 | `find_references` | What uses this? |
 
+Every tool takes a list, so that a model can look up everything it needs in one call.
+
 Rustle indexes the workspace in memory when it starts and checks for changed files on every
 call, so there is nothing to build, save or refresh by hand. It only reads files.
 
@@ -50,7 +52,7 @@ project's folder, or pass `--root <folder>`.
 Models often reach for grep out of habit. A line in the project's `CLAUDE.md` helps:
 
 ```text
-To find or read Rust code, use the rustle tools (search_symbols, get_symbols) before grep or reading files.
+For Rust code, use the rustle tools before grep or reading files, and look up several items in one call.
 ```
 
 ### Claude Code cloud sessions

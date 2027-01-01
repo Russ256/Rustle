@@ -73,6 +73,7 @@ pub struct Module {
     /// Set for `mod name { … }`.
     pub inline: Option<Span>,
     pub is_public: bool,
+    pub is_test: bool,
     pub items: Vec<SymId>,
     pub impls: Vec<ImplId>,
     pub uses: Vec<UseEntry>,
@@ -712,6 +713,7 @@ impl Builder<'_> {
             crate_index,
             file: file_id,
             is_public,
+            is_test: is_test || parsed.is_test,
             ..Module::default()
         });
         cfg.extend(parsed.cfg.iter().cloned());
@@ -777,6 +779,7 @@ impl Builder<'_> {
                     file: place.file,
                     inline: Some(inner.span),
                     is_public,
+                    is_test,
                     ..Module::default()
                 });
                 let dir = inline_dir(decl, place.file_dir, place.dir, place.nested);
