@@ -79,7 +79,7 @@ pub fn tokens<'a>(text: &'a str, edition: &str) -> Vec<Token<'a>> {
                     && prev.offset + 1 == offset
                     && matches!(
                         (prev.text, c),
-                        (":", ':') | ("-", '>') | ("=", '>') | ("=", '=') | ("!", '=')
+                        (":", ':') | (".", '.') | ("-", '>') | ("=", '>') | ("=", '=') | ("!", '=')
                     )
                 {
                     prev.text = &text[prev.offset..offset + 1];

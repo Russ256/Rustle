@@ -121,6 +121,10 @@ impl Engine {
         let normal = within.replace('\\', "/");
         let folder = normal.trim_start_matches("./").trim_end_matches('/');
         let shown = &self.index.files[symbol.file].shown;
+        // `crate`, `.` and `./` put no limit on where to look.
+        if matches!(folder, "" | "." | "crate") {
+            return true;
+        }
         if shown
             .strip_prefix(folder)
             .is_some_and(|r| r.is_empty() || r.starts_with('/'))
