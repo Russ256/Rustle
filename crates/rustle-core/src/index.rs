@@ -465,24 +465,24 @@ impl Index {
         }
         // A module does not hide a function that a glob import brings in.
         if only_modules(&out) {
-            let own = out.len();
             for entry in m.uses.iter().filter(|u| u.glob) {
                 let found = self.resolve_inner(module, &entry.path, search);
+                let mut imported = Vec::new();
                 for hit in found.hits {
                     if let Res::Mod(target) = hit
                         && found.rest == 0
                     {
-                        out.extend(self.lookup(target, name, search));
+                        imported.extend(self.lookup(target, name, search));
                     }
                 }
-                if out.len() > own {
+                // But it does hide other modules.
+                if !out.is_empty() {
+                    imported.retain(|r| !matches!(r, Res::Mod(_)));
+                }
+                out.extend(imported);
+                if !only_modules(&out) {
                     break;
                 }
-            }
-            if own > 0 {
-                let mut imported = out.split_off(own);
-                imported.retain(|r| !matches!(r, Res::Mod(_)));
-                out.extend(imported);
             }
         }
         out.dedup();

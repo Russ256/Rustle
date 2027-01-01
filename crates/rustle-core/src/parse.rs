@@ -751,7 +751,7 @@ fn blocks(name: &str, elements: &[SyntaxElement]) -> Vec<Block> {
             NodeOrToken::Node(node) => node,
             NodeOrToken::Token(token) => {
                 match token.kind() {
-                    SyntaxKind::SEMICOLON => in_declaration = false,
+                    SyntaxKind::SEMICOLON => (in_declaration, cfg) = (false, None),
                     SyntaxKind::STRUCT_KW
                     | SyntaxKind::ENUM_KW
                     | SyntaxKind::UNION_KW

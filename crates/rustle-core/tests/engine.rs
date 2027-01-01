@@ -264,7 +264,7 @@ fn items_in_labelled_blocks_inside_macros() {
          unstable: {\n            fn poll(&self) -> u8 { 2 }\n            cfg_rt! { fn deep(&self) {} }\n        }\n    }\n    \
          fn run(&self) { self.poll(); }\n}\n\
          variants! {\n    stable => { pub fn free() {} mod inner { pub fn leaf() {} } }\n    #[cfg(test)] unstable => { pub fn checked() {} }\n}\n\
-         odd! {\n    pub Mock<T> { fn mocked(); }\n    impl<A, B> Trait<A, B> for S where { fn hidden() {} } !\n    code: { let x = 1; fn local() {} }\n}\n",
+         odd! {\n    pub Mock<T> { fn mocked(); }\n    impl<A, B> Trait<A, B> for S where { fn hidden() {} } !\n    code: { let x = 1; fn local() {} }\n    #[cfg(test)] const X: u8 = 1;\n    other: { fn later() {} }\n}\n",
     )])
     .index();
     has(
@@ -283,6 +283,8 @@ fn items_in_labelled_blocks_inside_macros() {
     has(&get(&engine, "demo::inner::leaf"), &["pub fn leaf() {}"]);
     has(&get(&engine, "checked"), &["cfg(test)"]);
     assert_eq!(use_lines(&engine, "S::poll"), (vec![13], vec![]));
+    // The attribute belongs to the constant before it.
+    lacks(&get(&engine, "later"), &["cfg(", "not found"]);
     // Neither a method of some impl nor a function in a block of code is a free function.
     for name in ["hidden", "local", "mocked"] {
         has(&get(&engine, name), &["was not found"]);
@@ -327,6 +329,14 @@ fn functions_named_like_their_module() {
     has(&get(&engine, "flush"), &["flush is also a module"]);
     lacks(&get(&engine, "flush::flush"), &["also a module"]);
     assert_eq!(use_lines(&engine, "seek"), (vec![9], vec![]));
+    // Neither the module here nor one from an earlier glob hides the function.
+    let globs = Project::new(&[(
+        "src/lib.rs",
+        "mod fs {}\nmod os { pub mod fs {} }\nmod imp { pub fn fs() {} }\n\
+         use self::os::*;\nuse self::imp::*;\nfn f() { fs(); }\n",
+    )])
+    .index();
+    assert_eq!(use_lines(&globs, "imp::fs"), (vec![6], vec![]));
     // Outlines are about modules.
     for path in ["flush", "io::flush", "demo::io::flush"] {
         has(&engine.outline(Some(path), false), &["pub fn helper()"]);
