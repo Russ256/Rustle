@@ -604,6 +604,25 @@ fn file_outlines_are_brief() {
 }
 
 #[test]
+fn only_the_test_twin_of_a_module_is_folded() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "#[cfg(test)]\nmod imp { fn fake() {} }\n#[cfg(not(test))]\nmod imp { pub fn real() {} }\n",
+    )])
+    .index();
+    let text = engine.outline(Some("src/lib.rs"), true);
+    has(
+        &text,
+        &[
+            "2 mod imp  // 1 items, outline demo::imp  // cfg(test)\n",
+            "4 mod imp  // cfg(not(test))\n",
+            "pub fn real()",
+        ],
+    );
+    lacks(&text, &["fake"]);
+}
+
+#[test]
 fn files_of_tests_are_listed_in_full() {
     let engine = Project::new(&[
         ("src/lib.rs", "#[cfg(test)]\nmod checks;\n"),

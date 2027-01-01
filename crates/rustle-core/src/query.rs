@@ -861,10 +861,12 @@ impl Engine {
     /// For a test module that `outline_file` does not open, how to see inside.
     fn test_module_note(&self, id: SymId) -> String {
         let symbol = &self.index.symbols[id];
+        // By place, not name: `mod imp` can exist once for tests and once for real.
         let children = &self.index.modules[symbol.module].children;
-        let child = children
-            .iter()
-            .find(|(name, child)| *name == symbol.item.name && self.in_test_module(*child));
+        let child = children.iter().find(|(_, child)| {
+            self.index.modules[*child].inline == Some(symbol.item.span)
+                && self.in_test_module(*child)
+        });
         match child {
             Some((_, child)) if symbol.item.kind == Kind::Mod => {
                 let module = &self.index.modules[*child];
