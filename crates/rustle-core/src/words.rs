@@ -132,11 +132,16 @@ impl Query {
         }
     }
 
+    /// Whether the query is exactly this symbol's name, give or take case and underscores.
+    pub fn is_name(&self, words: &SymbolWords) -> bool {
+        words.squashed == self.squashed
+    }
+
     pub fn score(&self, words: &SymbolWords, item: &Item) -> Option<Score> {
         if self.squashed.is_empty() {
             return None;
         }
-        let name = if words.squashed == self.squashed {
+        let name = if self.is_name(words) {
             200.0
         } else if self.squashed.len() < 2 {
             0.0
