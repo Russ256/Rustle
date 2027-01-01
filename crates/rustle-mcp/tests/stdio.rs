@@ -118,7 +118,7 @@ fn serves_all_four_tools() {
 
     let (text, _) = client.call("search_symbols", json!({"query": "walk", "kind": ["fn"]}));
     assert!(
-        text.starts_with("fn demo::Robot::walk  src/lib.rs:3"),
+        text.starts_with("// fn demo::Robot::walk  src/lib.rs:3-3"),
         "{text}"
     );
     let (text, _) = client.call("get_symbols", json!({"symbols": ["Robot::walk"]}));

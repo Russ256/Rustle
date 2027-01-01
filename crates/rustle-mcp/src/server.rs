@@ -144,7 +144,7 @@ impl Rustle {
 #[tool_router]
 impl Rustle {
     #[tool(
-        description = "Find Rust functions, methods, structs, enums, traits, macros and other items by name or by words in their name, signature or doc comment. Returns each match's path, signature and file:line, not its source. Use this instead of grep to find where something is defined.",
+        description = "Find Rust functions, methods, structs, enums, traits, macros and other items by name or by words in their name, signature or doc comment. Returns each match's path, signature and file:line. If one match is clearly meant, its source is included, so there is no need to call get_symbols for it. Use this instead of grep to find where something is defined.",
         annotations(read_only_hint = true, open_world_hint = false),
         meta = always_load()
     )]
