@@ -985,6 +985,36 @@ fn references_through_imports_inside_functions() {
 }
 
 #[test]
+fn imports_inside_functions_keep_to_their_scope_and_names() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub mod a { pub struct Sep; impl Sep { pub fn new() {} } }\n\
+         mod outer {\n    use crate::a::Sep as S;\n    mod inner {\n\
+         pub struct S; impl S { pub fn new() {} }\n        fn f() { S::new(); }\n    }\n\
+         fn g() { S::new(); }\n}\n\
+         pub mod log { pub fn log() {} pub fn init() {} }\n\
+         fn h() {\n    use crate::log::{self, log};\n    log();\n    log::init();\n}\n\
+         fn i() {\n    use crate::log::{log, self};\n    log();\n    log::init();\n}\n",
+    )])
+    .index();
+    assert_eq!(use_lines(&engine, "Sep::new"), (vec![8], vec![]));
+    assert_eq!(use_lines(&engine, "inner::S::new"), (vec![6], vec![]));
+    assert_eq!(
+        use_lines(&engine, "log::log"),
+        (vec![12, 13, 17, 18], vec![])
+    );
+    assert_eq!(use_lines(&engine, "log::init"), (vec![14, 19], vec![]));
+
+    // An unfinished `use` does not take in the code after it.
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub fn count() {}\nfn f(count: u8) {\n    use crate::count as c\n    drop(count);\n}\n",
+    )])
+    .index();
+    assert_eq!(use_lines(&engine, "count"), (vec![3], vec![]));
+}
+
+#[test]
 fn paths_before_a_colon_in_macros_are_uses() {
     let engine = Project::new(&[(
         "src/lib.rs",

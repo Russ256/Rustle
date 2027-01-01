@@ -3,7 +3,7 @@
 //! Types are not inferred, so `x.lock()` cannot be tied to one `lock` method. Such uses
 //! are reported as possible. Uses that provably mean something else are dropped.
 
-use std::{collections::BTreeMap, fmt::Write, ops::Range};
+use std::{cmp::Ordering, collections::BTreeMap, fmt::Write, ops::Range};
 
 use rayon::prelude::*;
 
@@ -595,18 +595,33 @@ impl Engine {
         module: ModId,
         path: &[String],
     ) -> Resolved {
-        let in_scope = locals.iter().filter(|l| l.scope.contains(&i));
+        let in_scope = locals
+            .iter()
+            .filter(|l| path.first() == Some(&l.alias) && l.applies_at(i));
         // Scopes around `i` are nested, so the one that starts last is the innermost.
-        let nearest = in_scope
-            .filter(|l| path.first() == Some(&l.alias))
-            .max_by_key(|l| l.scope.start);
-        match nearest {
-            Some(import) => {
+        let innermost = in_scope.clone().map(|l| l.scope.start).max();
+        // `use log::{self, log}` binds one name twice, to a module and to a function.
+        let found: Vec<Resolved> = in_scope
+            .filter(|l| Some(l.scope.start) == innermost)
+            .map(|import| {
                 let full = [&import.path[..], &path[1..]].concat();
                 self.index.resolve(module, &full)
-            }
-            None => self.index.resolve(module, path),
+            })
+            .collect();
+        if found.is_empty() {
+            return self.index.resolve(module, path);
         }
+        let found = found.into_iter().filter(|f| !f.hits.is_empty());
+        found
+            .reduce(|mut a, b| match a.rest.cmp(&b.rest) {
+                Ordering::Less => a,
+                Ordering::Greater => b,
+                Ordering::Equal => {
+                    a.hits.extend(b.hits);
+                    a
+                }
+            })
+            .unwrap_or_default()
     }
 
     fn has_variant_glob(&self, module: ModId, owner: Option<&str>) -> bool {
@@ -677,6 +692,14 @@ struct LocalImport {
     statement: Range<usize>,
     /// The block it applies to.
     scope: Range<usize>,
+    /// Modules in that block, which do not see its imports.
+    modules: Vec<Range<usize>>,
+}
+
+impl LocalImport {
+    fn applies_at(&self, i: usize) -> bool {
+        self.scope.contains(&i) && !self.modules.iter().any(|m| m.contains(&i))
+    }
 }
 
 /// The imports written inside braces. This includes those of inline modules, where they
@@ -694,18 +717,30 @@ fn local_imports(tokens: &[Token<'_>]) -> Vec<LocalImport> {
         let Some(open) = enclosing_brace(tokens, i) else {
             continue;
         };
-        let Some(length) = tokens[i..].iter().position(|t| t.text == ";") else {
+        // Without its `;`, as while typing, there is no telling where it ends.
+        let in_tree = |t: &Token<'_>| match t.kind {
+            TokenKind::Word => !matches!(t.text, "use" | "let" | "fn" | "return"),
+            TokenKind::Punct => matches!(t.text, "::" | "{" | "}" | "," | "*"),
+            TokenKind::Literal => false,
+        };
+        let end = (i + 1..tokens.len()).find(|at| !in_tree(&tokens[*at]));
+        let Some(end) = end.filter(|end| tokens[*end].text == ";") else {
             continue;
         };
-        let statement = i..i + length;
+        let statement = i..end;
         let mut names = Vec::new();
         import_tree(&tokens[i + 1..statement.end], &[], &mut names);
         let scope = open..closing_brace(tokens, open);
+        let modules: Vec<Range<usize>> = (scope.start + 1..scope.end)
+            .filter(|at| tokens[*at].text == "{" && *at >= 2 && tokens[at - 2].text == "mod")
+            .map(|at| at..closing_brace(tokens, at))
+            .collect();
         out.extend(names.into_iter().map(|(alias, path)| LocalImport {
             alias,
             path,
             statement: statement.clone(),
             scope: scope.clone(),
+            modules: modules.clone(),
         }));
     }
     out
