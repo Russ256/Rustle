@@ -3,13 +3,13 @@
 //! Types are not inferred, so `x.lock()` cannot be tied to one `lock` method. Such uses
 //! are reported as possible. Uses that provably mean something else are dropped.
 
-use std::{collections::BTreeMap, fmt::Write};
+use std::{collections::BTreeMap, fmt::Write, ops::Range};
 
 use rayon::prelude::*;
 
 use crate::{
     engine::Engine,
-    index::{FileId, ModId, Owner, Res, SymId},
+    index::{FileId, ModId, Owner, Res, Resolved, SymId},
     lookup::Found,
     parse::{self, LineIndex},
     query::clip,
@@ -253,6 +253,7 @@ impl Engine {
             return vec![];
         }
         let tokens = parse::tokens(&text, &f.edition);
+        let locals = local_imports(&tokens);
         let mut lines = None;
         let mut out = Vec::new();
         for (i, token) in tokens.iter().enumerate() {
@@ -264,7 +265,7 @@ impl Engine {
             if !self.is_visible(target.vis, home, module) {
                 continue;
             }
-            let certainty = match self.judge(&tokens, i, module, target) {
+            let certainty = match self.judge(&tokens, &locals, i, module, target) {
                 Verdict::Yes => Certainty::Confirmed,
                 Verdict::Maybe => Certainty::Possible,
                 Verdict::No => continue,
@@ -326,13 +327,20 @@ impl Engine {
             .map(|s| s.path.as_str())
     }
 
-    fn judge(&self, tokens: &[Token<'_>], i: usize, module: ModId, target: &Target) -> Verdict {
+    fn judge(
+        &self,
+        tokens: &[Token<'_>],
+        locals: &[LocalImport],
+        i: usize,
+        module: ModId,
+        target: &Target,
+    ) -> Verdict {
         let text = |at: Option<usize>| at.and_then(|at| tokens.get(at)).map_or("", |t| t.text);
         let previous = text(i.checked_sub(1));
         let next = text(Some(i + 1));
 
         if target.shape == Shape::Field && is_shorthand(tokens, i) {
-            let ty = self.literal_type(tokens, i, module);
+            let ty = self.literal_type(tokens, locals, i, module);
             return if ty.is_some() && ty == target.owner {
                 Verdict::Yes
             } else {
@@ -362,7 +370,8 @@ impl Engine {
         let use_span = self.index.modules[module]
             .use_spans
             .iter()
-            .any(|s| s.contains(tokens[i].offset));
+            .any(|s| s.contains(tokens[i].offset))
+            || locals.iter().any(|l| l.statement.contains(&i));
         let is_field_access = previous == ".";
 
         match target.shape {
@@ -379,14 +388,17 @@ impl Engine {
                 }
                 let owner = target.owner.as_deref();
                 if next == ":" && matches!(previous, "{" | ",") {
-                    return match self.literal_type(tokens, i, module) {
+                    return match self.literal_type(tokens, locals, i, module) {
                         Some(ty) if Some(ty.as_str()) == owner => Verdict::Yes,
                         _ => Verdict::No,
                     };
                 }
                 return Verdict::No;
             }
-            _ if next == ":" && !in_where_clause(tokens, i) => return Verdict::No,
+            // `a::Name: Trait`, as some macros take, cannot declare `Name`.
+            _ if next == ":" && previous != "::" && !in_where_clause(tokens, i) => {
+                return Verdict::No;
+            }
             Shape::Method { .. } if is_field_access => {
                 // `x.lock` without a call is a field.
                 if next != "(" && next != "::" {
@@ -422,7 +434,11 @@ impl Engine {
         }
 
         if matches!(target.shape, Shape::Free | Shape::Macro) {
-            let found = self.index.resolve(module, &path);
+            let found = if use_span {
+                self.index.resolve(module, &path)
+            } else {
+                self.resolve_at(locals, i, module, &path)
+            };
             // In `foo::bar`, `foo` is a module even if a function shares its name.
             let is_module = is_fn
                 && next == "::"
@@ -474,7 +490,11 @@ impl Engine {
         let ty = if qualifier == ["Self"] {
             self.self_type(module, tokens[i].offset).map(str::to_string)
         } else {
-            let found = self.index.resolve(module, qualifier);
+            let found = if use_span {
+                self.index.resolve(module, qualifier)
+            } else {
+                self.resolve_at(locals, i, module, qualifier)
+            };
             if found.hits.contains(&Res::External) {
                 // Traits can be implemented for outside types.
                 return if in_trait {
@@ -566,6 +586,109 @@ impl Engine {
         }
     }
 
+    /// Like `Index::resolve`, for a path at token `i`, where imports inside the function
+    /// come before those of the module.
+    fn resolve_at(
+        &self,
+        locals: &[LocalImport],
+        i: usize,
+        module: ModId,
+        path: &[String],
+    ) -> Resolved {
+        let mut in_scope: Vec<&LocalImport> = locals
+            .iter()
+            .filter(|l| path.first() == Some(&l.alias) && l.applies_at(i))
+            .collect();
+        if in_scope.is_empty() {
+            return self.index.resolve(module, path);
+        }
+        // Scopes around `i` are nested, so the one that starts last is the innermost.
+        in_scope.sort_by_key(|l| std::cmp::Reverse(l.scope.start));
+        // A name can mean a module, a function and a macro at once, and an import hides only
+        // what it brings in itself: after `use crate::log;`, `log()` may be a function that
+        // the module imports. So look further out for what is still missing.
+        let mut hits: Vec<Res> = Vec::new();
+        let mut hidden = Names::default();
+        for scope in in_scope.chunk_by(|a, b| a.scope == b.scope) {
+            let mut here = Names::default();
+            for import in scope {
+                let found = self.index.resolve(module, &import.path);
+                if found.rest > 0 || found.hits.is_empty() {
+                    // An enum variant, or something unknown. Go by this import alone.
+                    let full = [&import.path[..], &path[1..]].concat();
+                    return self.index.resolve(module, &full);
+                }
+                for hit in found.hits {
+                    let names = self.names(hit);
+                    if !hidden.covers(names) {
+                        hits.push(hit);
+                    }
+                    here = here.with(names);
+                }
+            }
+            hidden = hidden.with(here);
+        }
+        if path.len() == 1 {
+            let outer = self.index.resolve(module, path);
+            if outer.rest == 0 {
+                let outer = outer.hits.into_iter();
+                hits.extend(outer.filter(|h| !hidden.covers(self.names(*h))));
+            }
+            return Resolved { hits, rest: 0 };
+        }
+        // Only modules and types can come before `::`.
+        if !hidden.types {
+            return self.index.resolve(module, path);
+        }
+        let mut out = Resolved::default();
+        for hit in hits.into_iter().filter(|h| self.names(*h).types) {
+            match hit {
+                Res::Mod(m) => {
+                    let rest = [&["self".to_string()], &path[1..]].concat();
+                    let found = self.index.resolve(m, &rest);
+                    if out.hits.is_empty() || found.rest < out.rest {
+                        out = found;
+                    } else if found.rest == out.rest {
+                        out.hits.extend(found.hits);
+                    }
+                }
+                _ if out.hits.is_empty() => {
+                    out = Resolved {
+                        hits: vec![hit],
+                        rest: if hit == Res::External {
+                            0
+                        } else {
+                            path.len() - 1
+                        },
+                    };
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The kinds of name that `hit` takes up.
+    fn names(&self, hit: Res) -> Names {
+        let kind = match hit {
+            Res::Mod(_) => Kind::Mod,
+            Res::Sym(id) => self.index.symbols[id].item.kind,
+            Res::External => {
+                return Names {
+                    types: true,
+                    values: true,
+                    macros: true,
+                };
+            }
+        };
+        Names {
+            types: !matches!(kind, Kind::Fn | Kind::Const | Kind::Static | Kind::Macro),
+            // `struct Foo;` and `struct Foo(u8);` are values too.
+            values: matches!(kind, Kind::Fn | Kind::Const | Kind::Static | Kind::Struct),
+            macros: kind == Kind::Macro,
+        }
+    }
+
     fn has_variant_glob(&self, module: ModId, owner: Option<&str>) -> bool {
         let uses = self.index.modules[module].uses.iter();
         uses.filter(|u| u.glob || u.path.len() > 1).any(|u| {
@@ -579,7 +702,13 @@ impl Engine {
     }
 
     /// Type named before the `{` that encloses `Type { name: … }`.
-    fn literal_type(&self, tokens: &[Token<'_>], i: usize, module: ModId) -> Option<String> {
+    fn literal_type(
+        &self,
+        tokens: &[Token<'_>],
+        locals: &[LocalImport],
+        i: usize,
+        module: ModId,
+    ) -> Option<String> {
         let open = enclosing_brace(tokens, i)?;
         let mut last = open.checked_sub(1)?;
         if tokens[last].text == ">" {
@@ -613,12 +742,159 @@ impl Engine {
         if path == ["Self"] {
             return self.self_type(module, tokens[i].offset).map(str::to_string);
         }
-        let found = self.index.resolve(module, &path);
+        let found = self.resolve_at(locals, i, module, &path);
         found.hits.iter().find_map(|h| match h {
             Res::Sym(id) if found.rest == 0 => Some(self.index.follow_alias(*id)),
             _ => None,
         })
     }
+}
+
+/// One name from a `use` inside a function or other block. Positions are token indexes.
+struct LocalImport {
+    alias: String,
+    path: Vec<String>,
+    statement: Range<usize>,
+    /// The block it applies to.
+    scope: Range<usize>,
+    /// Modules in that block, which do not see its imports.
+    modules: Vec<Range<usize>>,
+}
+
+/// Rust keeps types, values and macros apart, so one name can stand for one of each.
+#[derive(Debug, Default, Clone, Copy)]
+struct Names {
+    types: bool,
+    values: bool,
+    macros: bool,
+}
+
+impl Names {
+    fn with(self, other: Names) -> Names {
+        Names {
+            types: self.types || other.types,
+            values: self.values || other.values,
+            macros: self.macros || other.macros,
+        }
+    }
+
+    fn covers(self, other: Names) -> bool {
+        (self.types || !other.types)
+            && (self.values || !other.values)
+            && (self.macros || !other.macros)
+    }
+}
+
+impl LocalImport {
+    fn applies_at(&self, i: usize) -> bool {
+        self.scope.contains(&i) && !self.modules.iter().any(|m| m.contains(&i))
+    }
+}
+
+/// The imports written inside braces. This includes those of inline modules, where they
+/// say the same as the module itself.
+fn local_imports(tokens: &[Token<'_>]) -> Vec<LocalImport> {
+    let mut out = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        // Not `impl Trait + use<'a>`.
+        if token.kind != TokenKind::Word
+            || token.text != "use"
+            || tokens.get(i + 1).is_none_or(|t| t.text == "<")
+        {
+            continue;
+        }
+        let Some(open) = enclosing_brace(tokens, i) else {
+            continue;
+        };
+        // Without its `;`, as while typing, there is no telling where it ends.
+        let in_tree = |t: &Token<'_>| match t.kind {
+            TokenKind::Word => !matches!(t.text, "use" | "let" | "fn" | "return"),
+            TokenKind::Punct => matches!(t.text, "::" | "{" | "}" | "," | "*"),
+            TokenKind::Literal => false,
+        };
+        let end = (i + 1..tokens.len()).find(|at| !in_tree(&tokens[*at]));
+        let Some(end) = end.filter(|end| tokens[*end].text == ";") else {
+            continue;
+        };
+        let statement = i..end;
+        let mut names = Vec::new();
+        import_tree(&tokens[i + 1..statement.end], &[], &mut names);
+        let scope = open..closing_brace(tokens, open);
+        let modules: Vec<Range<usize>> = (scope.start + 1..scope.end)
+            .filter(|at| tokens[*at].text == "{" && *at >= 2 && tokens[at - 2].text == "mod")
+            .map(|at| at..closing_brace(tokens, at))
+            .collect();
+        out.extend(names.into_iter().map(|(alias, path)| LocalImport {
+            alias,
+            path,
+            statement: statement.clone(),
+            scope: scope.clone(),
+            modules: modules.clone(),
+        }));
+    }
+    out
+}
+
+/// Reads `a::b as c` or `a::{b, c::d}`. Globs are left out.
+fn import_tree(tokens: &[Token<'_>], prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
+    let mut path = prefix.to_vec();
+    let mut alias = None;
+    let mut at = 0;
+    while let Some(token) = tokens.get(at) {
+        match token.text {
+            // `::a::b` starts outside the crate.
+            "::" if path.is_empty() => path.push(String::new()),
+            "::" => {}
+            "as" => {
+                alias = tokens.get(at + 1).map(|t| t.text.to_string());
+                break;
+            }
+            "{" => {
+                let end = closing_brace(tokens, at);
+                let mut depth = 0usize;
+                let inside = tokens.get(at + 1..end).unwrap_or_default();
+                for part in inside.split(|t| {
+                    match t.text {
+                        "{" => depth += 1,
+                        "}" => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    depth == 0 && t.text == ","
+                }) {
+                    import_tree(part, &path, out);
+                }
+                return;
+            }
+            text if token.kind == TokenKind::Word => path.push(text.to_string()),
+            _ => return,
+        }
+        at += 1;
+    }
+    // `a::b::{self}` imports `b`.
+    if path.len() > 1 && path.last().is_some_and(|s| s == "self") {
+        path.pop();
+    }
+    if let Some(last) = path.last().filter(|_| !tokens.is_empty()) {
+        out.push((alias.unwrap_or_else(|| last.clone()), path));
+    }
+}
+
+/// Index of the `}` that closes the `{` at `open`, or the end.
+fn closing_brace(tokens: &[Token<'_>], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (at, token) in tokens.iter().enumerate().skip(open) {
+        match token.text {
+            "{" => depth += 1,
+            "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
 }
 
 /// Whether the `const` or `mut` at `i` belongs to a pointer or reference, as in `*const T`,
