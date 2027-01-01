@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "rustle": {
+      "type": "stdio",
+      "command": "rustle",
+      "args": ["serve"]
+    }
+  }
+}
