@@ -29,6 +29,21 @@ Then, from the root of the Rust project you want to index:
 claude mcp add rustle -- rustle serve
 ```
 
+Or, to share the setup with everyone who works on the project, commit a `.mcp.json` file in its
+root:
+
+```json
+{
+  "mcpServers": {
+    "rustle": {
+      "type": "stdio",
+      "command": "rustle",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
 Rustle indexes the project that Claude Code is open in. Other clients should start it in the
 project's folder, or pass `--root <folder>`.
 
@@ -40,8 +55,7 @@ To find or read Rust code, use the rustle tools (search_symbols, get_symbols) be
 
 ### Claude Code cloud sessions
 
-1. Run `claude mcp add --scope project rustle -- rustle serve` in your Rust repository and
-   commit the `.mcp.json` it writes.
+1. Commit the `.mcp.json` shown above to your Rust repository.
 2. Install Rustle in the cloud environment's setup script:
 
    ```sh
