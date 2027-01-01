@@ -96,6 +96,18 @@ pub struct Resolved {
     pub rest: usize,
 }
 
+/// Names being looked up while a path is resolved.
+#[derive(Default)]
+struct Search<'a> {
+    /// Lookups in progress, so that imports that lead back to themselves end.
+    active: HashSet<(ModId, &'a str)>,
+    /// Lookups known to find nothing. Without these, modules that glob-import each other
+    /// would be searched once for every route between them.
+    failed: HashSet<(ModId, &'a str)>,
+    /// `failed`, in the order found.
+    failures: Vec<(ModId, &'a str)>,
+}
+
 #[derive(Debug, Default)]
 pub struct Index {
     pub files: Vec<File>,
@@ -345,14 +357,14 @@ impl Index {
     /// Looks up a `::`-separated path as if written in `module`. An empty first segment is a
     /// leading `::`.
     pub fn resolve(&self, module: ModId, path: &[String]) -> Resolved {
-        self.resolve_inner(module, path, &mut HashSet::new())
+        self.resolve_inner(module, path, &mut Search::default())
     }
 
     fn resolve_inner<'a>(
         &'a self,
         module: ModId,
         path: &'a [String],
-        seen: &mut HashSet<(ModId, &'a str)>,
+        search: &mut Search<'a>,
     ) -> Resolved {
         let Some(first) = path.first() else {
             return Resolved {
@@ -376,7 +388,7 @@ impl Index {
                 .into_iter()
                 .collect(),
             name => {
-                let local = self.lookup(module, name, seen);
+                let local = self.lookup(module, name, search);
                 if local.is_empty() {
                     self.extern_crate(module, name)
                 } else {
@@ -406,7 +418,7 @@ impl Index {
                     .collect()
             } else {
                 mods.iter()
-                    .flat_map(|m| self.lookup(*m, name, seen))
+                    .flat_map(|m| self.lookup(*m, name, search))
                     .collect()
             };
             // `a::b` where `a` names both a module and a type.
@@ -429,31 +441,27 @@ impl Index {
         }
     }
 
-    fn lookup<'a>(
-        &'a self,
-        module: ModId,
-        name: &'a str,
-        seen: &mut HashSet<(ModId, &'a str)>,
-    ) -> Vec<Res> {
-        if !seen.insert((module, name)) {
+    fn lookup<'a>(&'a self, module: ModId, name: &'a str, search: &mut Search<'a>) -> Vec<Res> {
+        if search.failed.contains(&(module, name)) || !search.active.insert((module, name)) {
             return vec![];
         }
+        let failures = search.failures.len();
         let m = &self.modules[module];
         let mut out = m.names.get(name).cloned().unwrap_or_default();
         for entry in m.uses.iter().filter(|u| !u.glob && u.alias == name) {
-            let found = self.resolve_inner(module, &entry.path, seen);
+            let found = self.resolve_inner(module, &entry.path, search);
             if found.rest == 0 {
                 out.extend(found.hits);
             }
         }
         if out.is_empty() {
             for entry in m.uses.iter().filter(|u| u.glob) {
-                let found = self.resolve_inner(module, &entry.path, seen);
+                let found = self.resolve_inner(module, &entry.path, search);
                 for hit in found.hits {
                     if let Res::Mod(target) = hit
                         && found.rest == 0
                     {
-                        out.extend(self.lookup(target, name, seen));
+                        out.extend(self.lookup(target, name, search));
                     }
                 }
                 if !out.is_empty() {
@@ -461,7 +469,16 @@ impl Index {
                 }
             }
         }
-        seen.remove(&(module, name));
+        search.active.remove(&(module, name));
+        if out.is_empty() {
+            search.failed.insert((module, name));
+            search.failures.push((module, name));
+        } else {
+            // Anything that failed meanwhile may have done so only by leading back here.
+            for failure in search.failures.drain(failures..) {
+                search.failed.remove(&failure);
+            }
+        }
         out.dedup();
         out
     }
@@ -544,6 +561,10 @@ impl Index {
             }
         }
         for (id, path) in found {
+            // An exported macro is always at the crate root, whatever module it is written in.
+            if self.symbols[id].item.macro_export {
+                continue;
+            }
             if self.symbols[id].path != path {
                 self.symbols[id].public_path = Some(path);
             }

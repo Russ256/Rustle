@@ -327,6 +327,15 @@ impl Engine {
         let previous = text(i.checked_sub(1));
         let next = text(Some(i + 1));
 
+        if target.shape == Shape::Field && is_shorthand(tokens, i) {
+            let ty = self.literal_type(tokens, i, module);
+            return if ty.is_some() && ty == target.owner {
+                Verdict::Yes
+            } else {
+                Verdict::No
+            };
+        }
+
         // Definitions and bindings.
         let defines = matches!(
             previous,
@@ -336,10 +345,11 @@ impl Engine {
                 | "trait"
                 | "type"
                 | "mod"
-                | "let"
-                | "const"
                 | "static"
-        ) || (previous == "mut" && text(i.checked_sub(2)) != "&")
+        ) || (previous == "const" && !is_pointer(tokens, i - 1))
+            || (previous == "mut" && !is_pointer(tokens, i - 1))
+            // `let Foo { .. } = x` and `let Foo(x) = y` use `Foo`.
+            || (previous == "let" && !matches!(next, "{" | "(" | "::"))
             || (previous == "!" && text(i.checked_sub(2)) == "macro_rules");
         if defines {
             return Verdict::No;
@@ -372,7 +382,7 @@ impl Engine {
                 }
                 return Verdict::No;
             }
-            _ if next == ":" => return Verdict::No,
+            _ if next == ":" && !in_where_clause(tokens, i) => return Verdict::No,
             Shape::Method { .. } if is_field_access => {
                 // `x.lock` without a call is a field.
                 if next != "(" && next != "::" {
@@ -397,6 +407,16 @@ impl Engine {
             };
         };
 
+        let is_fn = self.index.symbols[target.symbols[0]].item.kind == Kind::Fn;
+        let mut shadowed = false;
+        if target.shape == Shape::Free && is_fn && path.len() == 1 && !use_span {
+            match local_binding(tokens, i) {
+                Some(Local::Certain) => return Verdict::No,
+                Some(Local::Possible) => shadowed = true,
+                None => {}
+            }
+        }
+
         if matches!(target.shape, Shape::Free | Shape::Macro) {
             let found = self.index.resolve(module, &path);
             if found.rest == 0 && !found.hits.is_empty() {
@@ -404,7 +424,11 @@ impl Engine {
                     .hits
                     .iter()
                     .any(|h| matches!(h, Res::Sym(id) if target.symbols.contains(id)));
-                return if hit { Verdict::Yes } else { Verdict::No };
+                return match hit {
+                    true if shadowed => Verdict::Maybe,
+                    true => Verdict::Yes,
+                    false => Verdict::No,
+                };
             }
             if found.rest > 0 {
                 // An associated item of something in the workspace.
@@ -416,8 +440,7 @@ impl Engine {
                 return if hit { Verdict::Yes } else { Verdict::Maybe };
             }
             // Lowercase and not called: almost always a local variable.
-            let kind = self.index.symbols[target.symbols[0]].item.kind;
-            if path.len() == 1 && kind == Kind::Fn && next != "(" {
+            if path.len() == 1 && is_fn && next != "(" {
                 return Verdict::No;
             }
             return Verdict::Maybe;
@@ -485,9 +508,8 @@ impl Engine {
         module: ModId,
         target: &Target,
     ) -> Verdict {
-        let on_self = i >= 2
-            && tokens[i - 2].text == "self"
-            && (i < 3 || !matches!(tokens[i - 3].text, "." | "::"));
+        let on_self =
+            i >= 2 && tokens[i - 2].text == "self" && (i < 3 || tokens[i - 3].text != "::");
         if !on_self {
             return Verdict::Maybe;
         }
@@ -568,12 +590,198 @@ impl Engine {
         if path == ["Self"] {
             return self.self_type(module, tokens[i].offset).map(str::to_string);
         }
+        // `fn f() -> Foo { name }` returns a variable.
+        let mut start = last.saturating_sub(2 * (path.len() - 1));
+        while start > 0
+            && (matches!(tokens[start - 1].text, "&" | "mut" | "dyn")
+                || tokens[start - 1].text.starts_with('\''))
+        {
+            start -= 1;
+        }
+        if start > 0 && tokens[start - 1].text == "->" {
+            return None;
+        }
         let found = self.index.resolve(module, &path);
         found.hits.iter().find_map(|h| match h {
-            Res::Sym(id) if found.rest == 0 => Some(self.index.symbols[*id].path.clone()),
+            Res::Sym(id) if found.rest == 0 => Some(self.index.follow_alias(*id)),
             _ => None,
         })
     }
+}
+
+/// Whether the `const` or `mut` at `i` belongs to a pointer or reference, as in `*const T`,
+/// `&mut T`, `&'a mut T` and `&raw const X`, rather than to a new name.
+fn is_pointer(tokens: &[Token<'_>], i: usize) -> bool {
+    let before = i.checked_sub(1).map_or("", |b| tokens[b].text);
+    matches!(before, "&" | "*" | "raw") || before.starts_with('\'')
+}
+
+/// Whether `i` is the `name` of `Foo { name }` or `Foo { ref mut name, .. }`. Blocks look the
+/// same, so the caller has to check what is before the brace.
+fn is_shorthand(tokens: &[Token<'_>], i: usize) -> bool {
+    let before = tokens[..i]
+        .iter()
+        .rfind(|t| !matches!(t.text, "ref" | "mut"))
+        .map_or("", |t| t.text);
+    let next = tokens.get(i + 1).map_or("", |t| t.text);
+    matches!(before, "{" | ",") && matches!(next, "}" | ",")
+}
+
+/// Whether `i` comes after a `where` that no body or `;` has ended.
+fn in_where_clause(tokens: &[Token<'_>], i: usize) -> bool {
+    tokens[..i]
+        .iter()
+        .rev()
+        .take_while(|t| !matches!(t.text, "{" | "}" | ";"))
+        .any(|t| t.text == "where")
+}
+
+/// A local variable that the name at a token may stand for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Local {
+    Certain,
+    /// Its scope may have ended before the token.
+    Possible,
+}
+
+/// Looks back through the function around `i` for a variable with the name at `i`.
+fn local_binding(tokens: &[Token<'_>], i: usize) -> Option<Local> {
+    let name = tokens[i].text;
+    if binding_at(tokens, i).is_some() {
+        return Some(Local::Certain);
+    }
+    let mut possible = None;
+    // Blocks that end before `i`; what they declare is out of reach.
+    let mut closed = 0usize;
+    // A `let` takes effect after its `;`, so `let x = x();` calls the function.
+    let mut after_statement = false;
+    for at in (0..i).rev() {
+        match tokens[at].text {
+            "}" => closed += 1,
+            "{" if closed > 0 => closed -= 1,
+            "{" => after_statement = false,
+            ";" if closed == 0 => after_statement = true,
+            // The start of the function, unless it is a type such as `fn(u8)`.
+            "fn" if closed == 0 && tokens[at + 1].kind == TokenKind::Word => break,
+            text if text == name && closed == 0 && tokens[at].kind == TokenKind::Word => {
+                match binding_at(tokens, at) {
+                    Some(Binding::Let) if after_statement => return Some(Local::Certain),
+                    Some(Binding::Parameter) => return Some(Local::Certain),
+                    Some(Binding::Let) | None => {}
+                    Some(Binding::Closure | Binding::Pattern) => possible = Some(Local::Possible),
+                }
+            }
+            _ => {}
+        }
+    }
+    possible
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Binding {
+    /// `let name` or `let mut name`.
+    Let,
+    /// `fn f(name: T)`.
+    Parameter,
+    /// `|name|`.
+    Closure,
+    /// Part of a pattern after `let` or `for`, or before `=>`.
+    Pattern,
+}
+
+/// Whether the name at `i` declares a variable rather than using one.
+fn binding_at(tokens: &[Token<'_>], i: usize) -> Option<Binding> {
+    let text = |at: Option<usize>| at.and_then(|at| tokens.get(at)).map_or("", |t| t.text);
+    let previous = text(i.checked_sub(1));
+    let next = text(Some(i + 1));
+    let is_mut = previous == "mut" && !is_pointer(tokens, i - 1);
+    let before = if is_mut {
+        text(i.checked_sub(2))
+    } else {
+        previous
+    };
+    if before == "let" {
+        return Some(Binding::Let);
+    }
+    if is_closure_parameter(tokens, i) {
+        return Some(Binding::Closure);
+    }
+    // Not `Foo { a: 1, name: 2 }`.
+    if next == ":" && matches!(before, "(" | ",") && enclosing_brace(tokens, i).is_none() {
+        return Some(Binding::Parameter);
+    }
+    if is_mut || previous == "ref" || next == "@" {
+        return Some(Binding::Pattern);
+    }
+    if matches!(next, "(" | "::" | ".") {
+        return None;
+    }
+    // `let (a, name) = …` and `for (a, name) in …`
+    let mut in_braces = false;
+    for at in (0..i).rev() {
+        match tokens[at].text {
+            "let" => return Some(Binding::Pattern),
+            // Not `impl Foo for Bar { fn f() { name } }`.
+            "for" if !in_braces => return Some(Binding::Pattern),
+            "{" => in_braces = true,
+            "=" | "=>" | "==" | ";" | "}" | "in" | "if" | "." | "fn" | "->" | "for" => break,
+            _ => {}
+        }
+    }
+    is_arm_pattern(tokens, i).then_some(Binding::Pattern)
+}
+
+/// Whether `i` is in `|a, name: T|`, and not in `a | name | b`.
+fn is_closure_parameter(tokens: &[Token<'_>], i: usize) -> bool {
+    let inside = |t: &Token<'_>| {
+        t.kind == TokenKind::Word
+            || matches!(t.text, "," | ":" | "::" | "&" | "(" | ")" | "<" | ">")
+    };
+    let Some(open) = tokens[..i].iter().rposition(|t| !inside(t)) else {
+        return false;
+    };
+    let close = tokens[i + 1..].iter().find(|t| !inside(t));
+    if tokens[open].text != "|" || close.is_none_or(|t| t.text != "|") {
+        return false;
+    }
+    // A bitwise or has a value on its left.
+    open.checked_sub(1).is_none_or(|b| {
+        let t = tokens[b];
+        match t.kind {
+            TokenKind::Word => matches!(t.text, "move" | "return" | "else" | "async" | "static"),
+            TokenKind::Literal => false,
+            TokenKind::Punct => !matches!(t.text, ")" | "]" | "}" | "?" | "|"),
+        }
+    })
+}
+
+/// Whether `i` is in the pattern of a match arm, such as `Some(name) =>`.
+fn is_arm_pattern(tokens: &[Token<'_>], i: usize) -> bool {
+    // How far the brackets around `i` have been closed, and whether the last token closed one.
+    let (mut depth, mut outermost, mut closes) = (0i32, 0i32, true);
+    let mut rest = tokens[i + 1..].iter();
+    while let Some(token) = rest.next() {
+        match token.text {
+            "=>" => return closes,
+            "if" if closes => {
+                // A guard leads to `=>`; an `if` after a block leads to another block.
+                let end = rest.find(|t| matches!(t.text, "=>" | "{" | ";"));
+                return end.is_some_and(|t| t.text == "=>");
+            }
+            ";" | "=" | "." => return false,
+            "(" | "[" | "{" => {
+                depth += 1;
+                closes = false;
+            }
+            ")" | "]" | "}" => {
+                depth -= 1;
+                closes = depth < outermost;
+                outermost = outermost.min(depth);
+            }
+            _ => closes = false,
+        }
+    }
+    false
 }
 
 /// Segments of the path ending at token `i`, or `None` when its start is not a plain name.

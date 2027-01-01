@@ -683,3 +683,153 @@ fn windows_line_endings() {
     has(&search(&engine, "a"), &["src/lib.rs:2", "pub fn a(x: u8)"]);
     has(&get(&engine, "b"), &["src/lib.rs:6-6"]);
 }
+
+/// Line numbers of certain and possible uses, in the order of the source.
+fn use_lines(engine: &Engine, symbol: &str) -> (Vec<usize>, Vec<usize>) {
+    let (mut certain, mut possible) = (vec![], vec![]);
+    for line in engine.references(symbol, 200).lines() {
+        let Some((number, _)) = line.get(..6).and_then(|l| l.split_at_checked(5)) else {
+            continue;
+        };
+        if let Ok(number) = number.trim().parse() {
+            let mark = line.as_bytes()[5];
+            if mark == b'?' {
+                &mut possible
+            } else {
+                &mut certain
+            }
+            .push(number);
+        }
+    }
+    certain.sort_unstable();
+    possible.sort_unstable();
+    (certain, possible)
+}
+
+#[test]
+fn references_after_ranges_pointers_and_in_bounds() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub const MAX: usize = 4;\n\
+         pub struct Foo { pub id: u8 }\n\
+         pub trait Tr {}\n\
+         pub fn make() -> u8 { 0 }\n\
+         fn a() { for _ in 0..MAX {} }\n\
+         fn b(s: &[u8]) -> &[u8] { &s[..MAX] }\n\
+         fn c() { for _ in 0..=MAX {} }\n\
+         fn d<'a>(x: &'a mut Foo) {}\n\
+         fn e(x: *const Foo) {}\n\
+         fn f(x: *mut Foo) {}\n\
+         fn g() where u8: Copy, Foo: Tr {}\n\
+         fn h(x: Foo) { let Foo { .. } = x; }\n\
+         fn i() { let _ = 0..make(); }\n\
+         fn j() { let Foo = 1; }\n\
+         struct K { Foo: u8 }\n\
+         struct L<Foo: Tr>(Foo);\n",
+    )])
+    .index();
+    assert_eq!(use_lines(&engine, "MAX"), (vec![5, 6, 7], vec![]));
+    assert_eq!(use_lines(&engine, "make"), (vec![13], vec![]));
+    let (foo, _) = use_lines(&engine, "Foo");
+    assert_eq!(foo[..5], [8, 9, 10, 11, 12]);
+    assert!(!foo.contains(&14) && !foo.contains(&15), "{foo:?}");
+}
+
+#[test]
+fn references_to_fields_in_shorthand_and_through_aliases() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub struct Foo { pub id: u8 }\n\
+         pub struct Bar { pub id: u8 }\n\
+         pub type Short = Foo;\n\
+         fn a(id: u8) -> Foo { let x = Foo { id }; x }\n\
+         fn b(x: Foo) { let Foo { id } = x; }\n\
+         fn c(x: Foo) { let Foo { ref id, .. } = x; }\n\
+         fn d(x: Foo) { let Foo { mut id } = x; }\n\
+         fn e() { Short { id: 1 }; }\n\
+         fn f(id: u8) { Bar { id }; }\n\
+         fn g(id: Foo) -> Foo { id }\n\
+         fn h(id: &Foo) -> &Foo { id }\n",
+    )])
+    .index();
+    assert_eq!(use_lines(&engine, "Foo::id"), (vec![4, 5, 6, 7, 8], vec![]));
+    assert_eq!(use_lines(&engine, "Bar::id"), (vec![9], vec![]));
+}
+
+#[test]
+fn local_variables_are_not_uses_of_a_function() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub fn count() -> u8 { 1 }\n\
+         fn a() { let count = 3; drop(count); }\n\
+         fn b(x: u8, count: u8) { drop(count); }\n\
+         fn c() { let count = count(); }\n\
+         fn d() { { let count = 3; } count(); }\n\
+         fn e() { [1].map(count); }\n\
+         fn f(x: Option<u8>) { if let Some(count) = x {} }\n\
+         fn g(x: Option<u8>) { match x { Some(count) => {} None => {} } }\n\
+         fn h() { for count in 0..3 {\n\
+         drop(count) } }\n\
+         fn i() { [1].map(|count| 1); }\n\
+         fn j(x: u8) { match x { 1 => drop(count), 2 => {} _ => {} } }\n\
+         fn k() { let mut count = 3;\n\
+         { drop(count) } }\n\
+         impl Tr for Foo { fn l() { drop(count) } }\n\
+         fn m(x: bool) { if x { drop(count) } if x {} }\n\
+         fn n() { S { a: 1, count: count() }; }\n\
+         fn o(a: u8, b: u8) { a | count | b; }\n\
+         fn p(x: u8) { match x { count if x > 1 => {} _ => {} } }\n",
+    )])
+    .index();
+    assert_eq!(
+        use_lines(&engine, "count"),
+        (vec![4, 5, 6, 12, 15, 16, 17, 18], vec![10])
+    );
+}
+
+#[test]
+fn search_understands_crate_and_the_root_folder() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub mod a { pub struct Foo; }\npub struct Bar;\n",
+    )])
+    .index();
+    has(&search(&engine, "crate::Bar"), &["struct demo::Bar"]);
+    has(&search(&engine, "crate::a::Foo"), &["struct demo::a::Foo"]);
+    for within in ["crate", ".", "./"] {
+        let options = SearchOptions {
+            within: Some(within.into()),
+            limit: 10,
+            ..SearchOptions::default()
+        };
+        has(&engine.search("Foo", &options), &["struct demo::a::Foo"]);
+    }
+}
+
+#[test]
+fn modules_that_glob_import_each_other_are_quick_to_index() {
+    // Following every route between 16 modules would never finish.
+    let mut source = String::new();
+    for i in 0..16 {
+        source += &format!("pub mod m{i} {{\n");
+        for j in (0..16).filter(|j| *j != i) {
+            source += &format!("pub use super::m{j}::*;\n");
+        }
+        source += &format!("pub struct S{i};\nimpl Missing for S{i} {{}}\n}}\n");
+    }
+    source += "pub mod last { use super::m0::*; impl S15 { pub fn hit(&self) {} } }\n";
+    let engine = Project::new(&[("src/lib.rs", &source)]).index();
+    has(&get(&engine, "S15::hit"), &["// fn demo::m15::S15::hit  "]);
+}
+
+#[test]
+fn exported_macros_live_at_the_crate_root() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub mod macros {\n    #[macro_export]\n    macro_rules! mine { () => {} }\n}\n",
+    )])
+    .index();
+    let text = search(&engine, "mine");
+    has(&text, &["macro demo::mine  src/lib.rs:3"]);
+    lacks(&text, &["exported as"]);
+}

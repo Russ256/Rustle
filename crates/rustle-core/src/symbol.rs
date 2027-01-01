@@ -172,7 +172,7 @@ pub struct ParsedFile {
     pub lines: usize,
 }
 
-/// A token with trivia dropped and `::`, `->`, `=>`, `==` and `!=` joined.
+/// A token with trivia dropped and `::`, `..`, `->`, `=>`, `==` and `!=` joined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token<'a> {
     pub kind: TokenKind,
