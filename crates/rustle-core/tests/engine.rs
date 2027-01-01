@@ -384,6 +384,32 @@ fn search_shows_the_source_of_a_clear_match() {
 }
 
 #[test]
+fn search_prefers_an_item_to_a_module_of_the_same_name() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub mod parser { pub fn other() {} }\npub struct Parser { depth: u8 }\n",
+    )])
+    .index();
+    let text = search(&engine, "parser");
+    assert!(
+        text.starts_with("// struct demo::Parser  src/lib.rs:2-2\npub struct Parser { depth: u8 }"),
+        "{text}"
+    );
+}
+
+#[test]
+fn search_keeps_the_signature_when_the_file_is_gone() {
+    let project = Project::new(&[("src/lib.rs", "pub fn walk(far: bool) {}\n")]);
+    let engine = project.open();
+    fs::remove_file(project.path().join("src/lib.rs")).unwrap();
+    let text = search(&engine, "walk");
+    assert!(
+        text.starts_with("fn demo::walk  src/lib.rs:1\n    pub fn walk(far: bool)"),
+        "{text}"
+    );
+}
+
+#[test]
 fn search_within() {
     let engine = Project::new(SYNC).index();
     let within = |w: &str| {

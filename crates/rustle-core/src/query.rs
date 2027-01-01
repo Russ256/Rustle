@@ -128,16 +128,18 @@ impl Engine {
     }
 
     /// The position of the one match that is surely meant: the only one, or the only one with
-    /// exactly the name searched for. `KEEP_ALIVE` prefers that spelling to `keepalive`.
+    /// exactly the name searched for. `KEEP_ALIVE` prefers that spelling to `keepalive`. Modules
+    /// have no source to show, so they don't count.
     fn clear_match(&self, name: &str, query: &Query, hits: &[SymId]) -> Option<usize> {
         if hits.len() == 1 {
             return Some(0);
         }
+        let symbols = &self.index.symbols;
         let only = |matches: &dyn Fn(SymId) -> bool| {
-            let mut found = (0..hits.len()).filter(|i| matches(hits[*i]));
+            let mut found = (0..hits.len())
+                .filter(|i| symbols[hits[*i]].item.kind != Kind::Mod && matches(hits[*i]));
             (found.next(), found.next().is_some())
         };
-        let symbols = &self.index.symbols;
         let (mut first, mut several) = only(&|id| symbols[id].item.name == name.trim());
         if first.is_none() {
             (first, several) = only(&|id| query.is_name(&symbols[id].words));
@@ -146,13 +148,17 @@ impl Engine {
     }
 
     /// Writes the item's source, as `get` does. Writes nothing and returns false if the source is
-    /// long, or if the item is a module.
+    /// long or can't be read, or if the item is a module.
     fn write_short_source(&self, out: &mut String, id: SymId) -> bool {
         let item = &self.index.symbols[id].item;
         if item.kind == Kind::Mod || item.span.end - item.span.start > MAX_SEARCH_SOURCE_BYTES {
             return false;
         }
-        self.write_source(out, id, &mut HashMap::new());
+        let mut source = String::new();
+        if !self.write_source(&mut source, id, &mut HashMap::new()) {
+            return false;
+        }
+        out.push_str(&source);
         out.push('\n');
         true
     }
@@ -322,7 +328,13 @@ impl Engine {
         }
     }
 
-    fn write_source(&self, out: &mut String, id: SymId, texts: &mut HashMap<FileId, String>) {
+    /// Returns whether the source could be read.
+    fn write_source(
+        &self,
+        out: &mut String,
+        id: SymId,
+        texts: &mut HashMap<FileId, String>,
+    ) -> bool {
         let symbol = &self.index.symbols[id];
         let item = &symbol.item;
         let file = &self.index.files[symbol.file];
@@ -342,7 +354,7 @@ impl Engine {
                 "// Use outline to see what it holds.\n{} {{ … }}",
                 item.signature
             );
-            return;
+            return true;
         }
         let text = texts
             .entry(symbol.file)
@@ -352,7 +364,7 @@ impl Engine {
                 out,
                 "// The file changed while it was being read. Try again."
             );
-            return;
+            return false;
         };
         let header = match symbol.owner {
             Owner::None => None,
@@ -393,6 +405,7 @@ impl Engine {
                 let _ = writeln!(out, "// {impls} impl blocks; outline lists their methods.");
             }
         }
+        true
     }
 
     /// The item's text, with the first line's indentation and without comments that
