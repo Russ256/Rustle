@@ -259,8 +259,12 @@ impl Engine {
                     if several {
                         let _ = writeln!(out, "// {} definitions of {query}", ids.len());
                     }
+                    let is_module = self.index.symbols[ids[0]].item.kind == Kind::Mod;
                     for id in ids {
                         self.write_source(&mut out, id, &mut texts);
+                    }
+                    if !is_module {
+                        self.write_module_note(&mut out, query);
                     }
                 }
                 Found::Member(id, member) => {
@@ -281,7 +285,10 @@ impl Engine {
                         m.path, self.index.files[m.file].shown
                     );
                 }
-                Found::Ambiguous(ids) => self.write_candidates(&mut out, query, &ids),
+                Found::Ambiguous(ids) => {
+                    self.write_candidates(&mut out, query, &ids);
+                    self.write_module_note(&mut out, query);
+                }
                 Found::Nothing(ids) => self.write_nothing(&mut out, query, &ids),
             }
         }
@@ -289,6 +296,16 @@ impl Engine {
             out.push_str("Pass at least one symbol path.\n");
         }
         self.finish(out)
+    }
+
+    /// Says so when `query`, which was taken to mean an item, is a module's name too.
+    pub(crate) fn write_module_note(&self, out: &mut String, query: &str) {
+        if self.names_module(query) {
+            let _ = writeln!(
+                out,
+                "// {query} is also a module. Use outline to see what it holds."
+            );
+        }
     }
 
     pub(crate) fn write_candidates(&self, out: &mut String, query: &str, ids: &[SymId]) {
@@ -448,7 +465,7 @@ impl Engine {
             }
             return self.finish(out);
         }
-        match self.find(target) {
+        match self.find_module(target) {
             Found::Module(module) => self.outline_module(&mut out, module, include_private),
             Found::Symbols(ids) => {
                 for id in ids {
