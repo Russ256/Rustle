@@ -16,6 +16,8 @@ const MAX_ITEM_BYTES: usize = 24_000;
 /// Total size of one answer. Clients reject or truncate much larger ones.
 const MAX_ANSWER_BYTES: usize = 60_000;
 const MAX_SIGNATURE_CHARS: usize = 300;
+/// A search shows the source of its one clear match, unless the source is longer than this.
+const MAX_SEARCH_SOURCE_BYTES: usize = 4_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchOptions {
@@ -92,8 +94,17 @@ impl Engine {
             let _ = writeln!(out, "No symbol matches every word of \"{query}\". Closest:");
         }
         let limit = options.limit.max(1);
-        for (_, _, id) in hits.iter().take(limit) {
-            self.write_hit(&mut out, *id);
+        let mut ids: Vec<SymId> = hits.iter().map(|h| h.2).collect();
+        let clear = any_complete
+            .then(|| self.clear_match(words, &parsed, &ids))
+            .flatten();
+        if let Some(at) = clear {
+            ids[..=at].rotate_right(1);
+        }
+        for (i, id) in ids.iter().take(limit).enumerate() {
+            if i > 0 || clear.is_none() || !self.write_short_source(&mut out, *id) {
+                self.write_hit(&mut out, *id);
+            }
         }
         if hits.len() > limit {
             let more = hits.len() - limit;
@@ -114,6 +125,36 @@ impl Engine {
             }
         }
         self.finish(out)
+    }
+
+    /// The position of the one match that is surely meant: the only one, or the only one with
+    /// exactly the name searched for. `KEEP_ALIVE` prefers that spelling to `keepalive`.
+    fn clear_match(&self, name: &str, query: &Query, hits: &[SymId]) -> Option<usize> {
+        if hits.len() == 1 {
+            return Some(0);
+        }
+        let only = |matches: &dyn Fn(SymId) -> bool| {
+            let mut found = (0..hits.len()).filter(|i| matches(hits[*i]));
+            (found.next(), found.next().is_some())
+        };
+        let symbols = &self.index.symbols;
+        let (mut first, mut several) = only(&|id| symbols[id].item.name == name.trim());
+        if first.is_none() {
+            (first, several) = only(&|id| query.is_name(&symbols[id].words));
+        }
+        first.filter(|_| !several)
+    }
+
+    /// Writes the item's source, as `get` does. Writes nothing and returns false if the source is
+    /// long, or if the item is a module.
+    fn write_short_source(&self, out: &mut String, id: SymId) -> bool {
+        let item = &self.index.symbols[id].item;
+        if item.kind == Kind::Mod || item.span.end - item.span.start > MAX_SEARCH_SOURCE_BYTES {
+            return false;
+        }
+        self.write_source(out, id, &mut HashMap::new());
+        out.push('\n');
+        true
     }
 
     fn is_within(&self, id: SymId, within: &str) -> bool {

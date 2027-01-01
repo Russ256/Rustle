@@ -302,7 +302,9 @@ fn search_ranks_names_first_and_hides_tests() {
     .index();
     let text = search(&engine, "parse_glob");
     assert!(
-        text.starts_with("fn demo::parse_glob  src/lib.rs:4\n    pub fn parse_glob"),
+        text.starts_with(
+            "// fn demo::parse_glob  src/lib.rs:4-4\npub fn parse_glob(text: &str) {}\n\nstruct demo::GlobParser  src/lib.rs:3\n"
+        ),
         "{text}"
     );
     has(
@@ -317,7 +319,7 @@ fn search_ranks_names_first_and_hides_tests() {
         ..Default::default()
     };
     let text = engine.search("parsing globs", &options);
-    assert!(text.starts_with("struct demo::GlobParser"), "{text}");
+    assert!(text.starts_with("// struct demo::GlobParser"), "{text}");
     lacks(&text, &["fn "]);
 
     let options = SearchOptions {
@@ -335,6 +337,50 @@ fn search_ranks_names_first_and_hides_tests() {
     );
     has(&search(&engine, "zebra"), &["No symbols match"]);
     has(&search(&engine, ""), &["No symbols match"]);
+}
+
+#[test]
+fn search_shows_the_source_of_a_clear_match() {
+    let long = "    step();\n".repeat(500);
+    let source = format!(
+        "pub struct Robot;\nimpl Robot {{\n    /// Moves.\n    pub fn walk(&self) {{ self.step() }}\n    \
+         fn step(&self) {{}}\n}}\npub fn walk_far() {{}}\n\
+         pub mod a {{ pub fn twin() {{ one() }} }}\npub mod b {{ pub fn twin() {{ two() }} }}\n\
+         pub fn endless() {{\n{long}}}\npub mod place {{}}\n\
+         const MAX_AGE: u8 = 9;\npub fn maxage() {{}}\n"
+    );
+    let engine = Project::new(&[("src/lib.rs", &source)]).index();
+
+    // The only item with that name. Others that contain the words keep to one signature.
+    let text = search(&engine, "walk");
+    assert!(
+        text.starts_with(
+            "// fn demo::Robot::walk  src/lib.rs:3-4\nimpl Robot {\n    /// Moves.\n    pub fn walk(&self) { self.step() }\n}\n\n"
+        ),
+        "{text}"
+    );
+    has(
+        &text,
+        &["fn demo::walk_far  src/lib.rs:7\n    pub fn walk_far()"],
+    );
+    // The only match at all.
+    has(&search(&engine, "walk far"), &["pub fn walk_far() {}"]);
+
+    // The exact spelling wins.
+    has(&search(&engine, "MAX_AGE"), &["MAX_AGE: u8 = 9;"]);
+    lacks(&search(&engine, "max age"), &["u8 = 9;"]);
+
+    // Two items share the name, or not every word was found.
+    lacks(&search(&engine, "twin"), &["one()", "two()"]);
+    has(&search(&engine, "a::twin"), &["one()"]);
+    lacks(&search(&engine, "walk zebra"), &["self.step()"]);
+    // Too long, or a module.
+    lacks(&search(&engine, "endless"), &["step();"]);
+    has(
+        &search(&engine, "endless"),
+        &["fn demo::endless  src/lib.rs:10"],
+    );
+    has(&search(&engine, "place"), &["mod demo::place  src/lib.rs"]);
 }
 
 #[test]
@@ -680,7 +726,10 @@ fn windows_line_endings() {
         "/// Doc.\r\npub fn a(\r\n    x: u8,\r\n) {}\r\n\r\nfn b() {}\r\n",
     )])
     .index();
-    has(&search(&engine, "a"), &["src/lib.rs:2", "pub fn a(x: u8)"]);
+    has(
+        &search(&engine, "a"),
+        &["src/lib.rs:1-4", "pub fn a(\r\n    x: u8,\r\n) {}"],
+    );
     has(&get(&engine, "b"), &["src/lib.rs:6-6"]);
 }
 
@@ -856,6 +905,6 @@ fn exported_macros_live_at_the_crate_root() {
     )])
     .index();
     let text = search(&engine, "mine");
-    has(&text, &["macro demo::mine  src/lib.rs:3"]);
+    has(&text, &["macro demo::mine  src/lib.rs:2-3"]);
     lacks(&text, &["exported as"]);
 }
