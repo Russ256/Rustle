@@ -578,7 +578,8 @@ fn outlines_traits() {
         "src/lib.rs",
         "pub trait Shape {\n    type Unit;\n    fn area(\n        &self,\n        scale: u32,\n    ) -> f64;\n    fn name(&self) -> String { String::new() }\n}\n\
          struct Dot;\nimpl Shape for Dot { type Unit = u8; fn area(&self, scale: u32) -> f64 { 0.0 } }\n\
-         impl Shape for Vec<u8> { type Unit = u8; fn area(&self, scale: u32) -> f64 { 0.0 } }\n",
+         impl Shape for Vec<u8> { type Unit = u8; fn area(&self, scale: u32) -> f64 { 0.0 } }\n\
+         #[cfg(test)]\nmod tests { struct A; impl super::Shape for A {} struct B; impl super::Shape for B {} }\n",
     )])
     .index();
     let text = engine.outline(Some("Shape"), true);
@@ -587,7 +588,7 @@ fn outlines_traits() {
         &[
             "fn area(&self, scale: u32) -> f64\n",
             "fn name(&self) -> String  // provided",
-            "Implemented by 2 types: Dot, Vec<u8>",
+            "Implemented by 2 types:\nsrc/lib.rs: 10 Dot, 11 Vec<u8>\n2 more in tests.\n",
         ],
     );
     has(

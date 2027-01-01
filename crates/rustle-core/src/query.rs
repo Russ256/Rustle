@@ -1,10 +1,14 @@
 //! `search`, `get` and `outline`, rendered as compact text.
 
-use std::{collections::HashMap, fmt::Write, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    path::Path,
+};
 
 use crate::{
     engine::Engine,
-    index::{FileId, ImplId, ModId, Owner, SymId},
+    index::{FileId, Impl, ImplId, ModId, Owner, SymId},
     lookup::Found,
     symbol::*,
     words::Query,
@@ -15,6 +19,7 @@ use crate::{
 const MAX_ITEM_BYTES: usize = 24_000;
 /// Total size of one answer. Clients reject or truncate much larger ones.
 const MAX_ANSWER_BYTES: usize = 60_000;
+const MAX_IMPLEMENTORS: usize = 40;
 const MAX_SIGNATURE_CHARS: usize = 300;
 /// A search shows the source of its one clear match, unless the source is longer than this.
 const MAX_SEARCH_SOURCE_BYTES: usize = 4_000;
@@ -728,24 +733,7 @@ impl Engine {
                     self.write_line(out, other, extra, 4);
                 }
             }
-            let mut types: Vec<&str> = self
-                .index
-                .impls
-                .iter()
-                .filter(|i| i.trait_path.as_deref() == Some(&symbol.path) && !i.block.is_test)
-                .map(|i| i.block.self_text.as_str())
-                .collect();
-            types.sort_unstable();
-            types.dedup();
-            if !types.is_empty() {
-                let shown = types
-                    .iter()
-                    .take(40)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let _ = writeln!(out, "Implemented by {} types: {shown}", types.len());
-            }
+            self.write_implementors(out, &symbol.path);
         }
         let impls = self
             .index
@@ -759,6 +747,40 @@ impl Engine {
             .filter(|i| is_test || !self.index.impls[*i].block.is_test)
             .collect();
         self.write_impls(out, &impls, include_private);
+    }
+
+    /// Lists the types that implement a trait, by file, each with the line of its impl.
+    fn write_implementors(&self, out: &mut String, trait_path: &str) {
+        let impls = self.index.impls.iter();
+        let (tests, mut impls): (Vec<_>, Vec<_>) = impls
+            .filter(|i| i.trait_path.as_deref() == Some(trait_path))
+            .partition(|i| i.block.is_test);
+        let count = |impls: &[&Impl]| {
+            let types: HashSet<&str> = impls.iter().map(|i| i.block.self_text.as_str()).collect();
+            types.len()
+        };
+        if !impls.is_empty() {
+            let _ = writeln!(out, "Implemented by {} types:", count(&impls));
+        }
+        impls.sort_by_key(|i| (&self.index.files[i.file].shown, i.block.line));
+        // A type can implement a generic trait many times.
+        let mut seen = HashSet::new();
+        impls.retain(|i| seen.insert((i.file, i.block.self_text.as_str())));
+        let shown = &impls[..impls.len().min(MAX_IMPLEMENTORS)];
+        for group in shown.chunk_by(|a, b| a.file == b.file) {
+            let types: Vec<String> = group
+                .iter()
+                .map(|i| format!("{} {}", i.block.line, i.block.self_text))
+                .collect();
+            let file = &self.index.files[group[0].file].shown;
+            let _ = writeln!(out, "{file}: {}", types.join(", "));
+        }
+        if impls.len() > shown.len() {
+            let _ = writeln!(out, "{} more.", impls.len() - shown.len());
+        }
+        if !tests.is_empty() {
+            let _ = writeln!(out, "{} more in tests.", count(&tests));
+        }
     }
 
     fn write_impls(&self, out: &mut String, impls: &[ImplId], include_private: bool) {
