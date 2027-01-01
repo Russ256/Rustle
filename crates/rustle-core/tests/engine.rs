@@ -686,10 +686,10 @@ fn references_use_what_the_source_proves() {
         &text,
         &[
             "demo::a::Job::new: 3 uses",
-            "    3  let j = Job::new();",
-            "    4  let a = a::Alias::new();",
+            "\n  3 let j = Job::new();",
+            "\n  4 let a = a::Alias::new();",
             "println!(\"{}\", Job::new().id)",
-            "fn demo::c::makes  src/c.rs",
+            "\nsrc/c.rs  mod demo::c\nfn makes\n",
         ],
     );
     lacks(&text, &["Other::new", "Vec::new", "// Job", "?"]);
@@ -698,8 +698,8 @@ fn references_use_what_the_source_proves() {
     has(
         &text,
         &[
-            "    7  fn again(&self) { self.run(); }",
-            "    7? j.run();",
+            "\n  7 fn again(&self) { self.run(); }",
+            "\n  7? j.run();",
             "1 certain",
         ],
     );
@@ -777,7 +777,7 @@ fn crates_see_each_other_and_only_their_dependencies() {
     has(&get(&engine, "main"), &["// fn app::bin::app::main"]);
     has(
         &engine.references("helper", 9),
-        &["1 use\n", "fn app::bin::app::main"],
+        &["1 use\n", "app/src/main.rs  mod app::bin::app\nfn main\n"],
     );
     let text = engine.references("Thing::go", 9);
     has(&text, &["app/src/main.rs"]);
@@ -913,12 +913,17 @@ fn windows_line_endings() {
 fn use_lines(engine: &Engine, symbol: &str) -> (Vec<usize>, Vec<usize>) {
     let (mut certain, mut possible) = (vec![], vec![]);
     for line in engine.references(symbol, 200).lines() {
-        let Some((number, _)) = line.get(..6).and_then(|l| l.split_at_checked(5)) else {
-            continue;
+        let number = line.trim_start().split(' ').next().unwrap_or("");
+        let (number, is_possible) = match number.strip_suffix('?') {
+            Some(number) => (number, true),
+            None => (number, false),
         };
-        if let Ok(number) = number.trim().parse() {
-            let mark = line.as_bytes()[5];
-            if mark == b'?' {
+        // The heading also counts the uses: "1 certain. 2 marked ?".
+        if line.contains(" certain. ") {
+            continue;
+        }
+        if let Ok(number) = number.parse() {
+            if is_possible {
                 &mut possible
             } else {
                 &mut certain
@@ -929,6 +934,27 @@ fn use_lines(engine: &Engine, symbol: &str) -> (Vec<usize>, Vec<usize>) {
     certain.sort_unstable();
     possible.sort_unstable();
     (certain, possible)
+}
+
+#[test]
+fn references_name_each_file_once() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub fn go() {}\npub struct Dot;\nimpl Drop for Dot { fn drop(&mut self) { go() } }\n\
+         fn a() { go() }\nfn b() { go() }\nstatic X: () = go();\n",
+    )])
+    .index();
+    let text = engine.references("go", 9);
+    assert_eq!(text.matches("src/lib.rs").count(), 1, "{text}");
+    has(
+        &text,
+        &[
+            "src/lib.rs  mod demo\n",
+            "\nfn <Dot as Drop>::drop\n  3 ",
+            "\nfn a\n  4 ",
+            "\nfn b\n  5 ",
+        ],
+    );
 }
 
 #[test]
