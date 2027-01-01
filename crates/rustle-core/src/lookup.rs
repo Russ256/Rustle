@@ -132,13 +132,41 @@ fn trait_key(text: &str, generics: bool) -> String {
     }
 }
 
+/// What to return for a name that a module shares with something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prefer {
+    Item,
+    Module,
+}
+
 impl Engine {
+    /// Finds an item, or a module if no item has the name.
     pub fn find(&self, text: &str) -> Found {
+        self.find_preferring(text, Prefer::Item)
+    }
+
+    /// Finds a module, or an item if no module has the name.
+    pub fn find_module(&self, text: &str) -> Found {
+        self.find_preferring(text, Prefer::Module)
+    }
+
+    /// Whether `text` could also mean a module.
+    pub fn names_module(&self, text: &str) -> bool {
+        match self.find_module(text) {
+            Found::Module(_) => true,
+            Found::Symbols(ids) | Found::Ambiguous(ids) => ids
+                .iter()
+                .any(|id| self.index.symbols[*id].item.kind == Kind::Mod),
+            _ => false,
+        }
+    }
+
+    fn find_preferring(&self, text: &str, prefer: Prefer) -> Found {
         let query = PathQuery::parse(text);
         if query.segments.is_empty() {
             return Found::Nothing(vec![]);
         }
-        if let Some(found) = self.find_exact(&query) {
+        if let Some(found) = self.find_exact(&query, prefer) {
             return found;
         }
         // The last segment may be a field or variant.
@@ -148,7 +176,7 @@ impl Engine {
                 segments: parent.to_vec(),
                 ..PathQuery::default()
             };
-            let owners = match self.find_exact(&parent) {
+            let owners = match self.find_exact(&parent, Prefer::Item) {
                 Some(Found::Symbols(ids) | Found::Ambiguous(ids)) => ids,
                 _ => vec![],
             };
@@ -162,20 +190,24 @@ impl Engine {
         Found::Nothing(self.closest(&query))
     }
 
-    fn find_exact(&self, query: &PathQuery) -> Option<Found> {
+    fn find_exact(&self, query: &PathQuery, prefer: Prefer) -> Option<Found> {
         let index = &self.index;
         let path = query.segments.join("::");
+        let is_module = |id: &SymId| index.symbols[*id].item.kind == Kind::Mod;
         let mut modules: Vec<ModId> = Vec::new();
         let mut ids: Vec<SymId> = Vec::new();
 
         if let Some(exact) = index.by_path.get(&path) {
             ids = self.with_trait(exact, query);
         }
-        if ids.is_empty() {
-            (ids, modules) = self.follow(query);
-            ids = self.with_trait(&ids, query);
+        // A module may hide an item that is re-exported next to it.
+        if ids.iter().all(is_module) {
+            let (followed, found) = self.follow(query);
+            ids.extend(self.with_trait(&followed, query));
+            modules = found;
         }
-        if ids.is_empty() && modules.is_empty() {
+        let only_module = ids.iter().all(is_module) && !(ids.is_empty() && modules.is_empty());
+        if ids.is_empty() && modules.is_empty() || only_module && prefer == Prefer::Item {
             let name = query.segments.last()?;
             let named = index.by_name.get(name).map_or(&[][..], Vec::as_slice);
             let matching: Vec<SymId> = named
@@ -188,16 +220,18 @@ impl Engine {
                             .as_ref()
                             .is_some_and(|p| ends_with(p, &query.segments))
                 })
+                // A test is a worse guess than the module.
+                .filter(|id| !only_module || !is_module(id) && !index.is_test(&self.ws, *id))
                 .collect();
-            ids = self.with_trait(&matching, query);
+            ids.extend(self.with_trait(&matching, query));
         }
 
-        // `mod foo` next to `fn foo` or `struct foo`: the module is reachable by `outline`.
-        if ids
-            .iter()
-            .any(|id| index.symbols[*id].item.kind != Kind::Mod)
-        {
-            ids.retain(|id| index.symbols[*id].item.kind != Kind::Mod);
+        // `mod foo` next to `fn foo` or `struct foo`
+        match prefer {
+            Prefer::Item if !ids.iter().all(is_module) => ids.retain(|id| !is_module(id)),
+            Prefer::Module if ids.iter().any(is_module) => ids.retain(is_module),
+            Prefer::Module if !modules.is_empty() => ids.clear(),
+            _ => {}
         }
         if query.is_macro
             && ids

@@ -466,27 +466,40 @@ impl Ctx<'_> {
                     if self.depth >= MAX_MACRO_DEPTH {
                         continue;
                     }
-                    const WRAP: &str = "impl X{";
-                    let parsed = SourceFile::parse(&format!("{WRAP}{body}}}"), self.edition);
-                    if !parsed.errors().is_empty() {
+                    let attrs = Attrs::read(it.attrs(), false);
+                    let inherited = via(&inherit(inherited, &attrs), &name, None);
+                    if let Some(items) = self.assoc_body(&body, start, &inherited) {
+                        out.extend(items);
                         continue;
                     }
-                    let inherited = via(inherited, &name, None);
-                    let inner = parsed.tree().items().find_map(|item| match item {
-                        ast::Item::Impl(it) => it.assoc_item_list(),
-                        _ => None,
-                    });
-                    // The body always follows at least `name!{`, but guard the subtraction.
-                    let Some(base) = (self.base + start).checked_sub(WRAP.len()) else {
+                    let Some(tree) = it.token_tree() else {
                         continue;
                     };
-                    if let Some(inner) = inner {
-                        out.extend(self.nested(base, |ctx| ctx.assoc_items(&inner, &inherited)));
+                    for block in blocks(&name, &inside(&tree)) {
+                        let inherited = via(&inherited, &name, block.cfg);
+                        let items = self.assoc_body(&block.body, block.start, &inherited);
+                        out.extend(items.into_iter().flatten());
                     }
                 }
             }
         }
         out
+    }
+
+    /// Reads `body`, found at `start`, as the inside of an impl. `None` if it is something else.
+    fn assoc_body(&mut self, body: &str, start: usize, inherited: &Inherited) -> Option<Vec<Item>> {
+        const WRAP: &str = "impl X{";
+        let parsed = SourceFile::parse(&format!("{WRAP}{body}}}"), self.edition);
+        if !parsed.errors().is_empty() {
+            return None;
+        }
+        let list = parsed.tree().items().find_map(|item| match item {
+            ast::Item::Impl(it) => it.assoc_item_list(),
+            _ => None,
+        })?;
+        // The body always follows at least `name!{`, but guard the subtraction.
+        let base = (self.base + start).checked_sub(WRAP.len())?;
+        Some(self.nested(base, |ctx| ctx.assoc_items(&list, inherited)))
     }
 
     fn nested<T>(&mut self, base: usize, f: impl FnOnce(&mut Self) -> T) -> T {
@@ -519,33 +532,19 @@ impl Ctx<'_> {
         }
 
         let Some(tree) = it.token_tree() else { return };
-        let mut elements: Vec<SyntaxElement> = tree.syntax().children_with_tokens().collect();
-        if elements.len() < 2 {
-            return;
-        }
-        elements.pop();
-        elements.remove(0);
-
-        // `cfg_if! { if #[cfg(a)] { items } else { items } }`
-        if name == "cfg_if" {
-            let mut cfg = None;
-            for element in &elements {
-                let NodeOrToken::Node(node) = element else {
-                    continue;
-                };
-                let text = node.text().to_string();
-                if text.starts_with('[') {
-                    cfg = cfg_predicate(text.trim_matches(['[', ']']).trim());
-                } else if text.starts_with('{') && text.len() >= 2 {
-                    let parsed = SourceFile::parse(&text[1..text.len() - 1], self.edition);
-                    let predicate = Some(cfg.take().unwrap_or_else(|| "else".into()));
-                    let inherited = via(&inherited, &name, predicate);
-                    let base = self.base + usize::from(node.text_range().start()) + 1;
-                    self.nested(base, |ctx| {
-                        ctx.items(parsed.tree().items(), scope, &inherited)
-                    });
-                }
+        let elements = inside(&tree);
+        for block in blocks(&name, &elements) {
+            let parsed = SourceFile::parse(&block.body, self.edition);
+            // Other macros can hold anything in braces, so only believe what is clearly items.
+            if name != "cfg_if" && !parsed.errors().is_empty() {
+                continue;
             }
+            let inherited = via(&inherited, &name, block.cfg);
+            self.nested(self.base + block.start, |ctx| {
+                ctx.items(parsed.tree().items(), scope, &inherited)
+            });
+        }
+        if name == "cfg_if" {
             return;
         }
 
@@ -711,6 +710,91 @@ impl Ctx<'_> {
             line: self.line(tree.syntax().text_range().start().into()),
         });
     }
+}
+
+/// A `{ … }` of items in the arguments of a macro, such as `stable: { … }`.
+struct Block {
+    body: String,
+    start: usize,
+    cfg: Option<String>,
+}
+
+/// The blocks of `cfg_if! { if #[cfg(a)] { items } else { items } }` and
+/// `variants! { stable: { items }, unstable: { items } }`.
+fn blocks(name: &str, elements: &[SyntaxElement]) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut cfg = None;
+    // Whether the braces to come belong to something like `struct Foo` or `impl Foo`.
+    let mut in_declaration = false;
+    // The two elements before this one.
+    let mut before = [None, None];
+    for element in elements.iter().filter(|e| !e.kind().is_trivia()) {
+        let [second, first] = before;
+        before = [first, Some(element)];
+        // Not `mock! { pub Foo<T> { fn method(); } }`, where the braces belong to a name.
+        let is_labelled = match first.map(SyntaxElement::kind) {
+            Some(SyntaxKind::R_ANGLE) => {
+                second.is_some_and(|e: &SyntaxElement| e.kind() == SyntaxKind::EQ)
+            }
+            Some(kind) => matches!(
+                kind,
+                SyntaxKind::COLON
+                    | SyntaxKind::COMMA
+                    | SyntaxKind::SEMICOLON
+                    | SyntaxKind::FAT_ARROW
+                    | SyntaxKind::ELSE_KW
+                    | SyntaxKind::TOKEN_TREE
+            ),
+            None => true,
+        };
+        let node = match element {
+            NodeOrToken::Node(node) => node,
+            NodeOrToken::Token(token) => {
+                match token.kind() {
+                    SyntaxKind::SEMICOLON => (in_declaration, cfg) = (false, None),
+                    SyntaxKind::STRUCT_KW
+                    | SyntaxKind::ENUM_KW
+                    | SyntaxKind::UNION_KW
+                    | SyntaxKind::TRAIT_KW
+                    | SyntaxKind::IMPL_KW
+                    | SyntaxKind::MOD_KW
+                    | SyntaxKind::EXTERN_KW
+                    | SyntaxKind::FN_KW
+                    | SyntaxKind::CONST_KW
+                    | SyntaxKind::STATIC_KW => in_declaration = true,
+                    _ => {}
+                }
+                continue;
+            }
+        };
+        let text = node.text().to_string();
+        if text.starts_with('[') {
+            cfg = cfg_predicate(text.trim_matches(['[', ']']).trim()).or(cfg);
+        } else if text.starts_with('{') && text.len() >= 2 {
+            let cfg = cfg
+                .take()
+                .or_else(|| (name == "cfg_if").then(|| "else".into()));
+            if !std::mem::take(&mut in_declaration) && is_labelled {
+                out.push(Block {
+                    body: text[1..text.len() - 1].to_string(),
+                    start: usize::from(node.text_range().start()) + 1,
+                    cfg,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// What is between the delimiters of a macro call.
+fn inside(tree: &ast::TokenTree) -> Vec<SyntaxElement> {
+    let mut out: Vec<SyntaxElement> = tree.syntax().children_with_tokens().collect();
+    if out.len() < 2 {
+        return vec![];
+    }
+    out.pop();
+    out.remove(0);
+    out
 }
 
 /// Name, contents and content offset of a macro call.

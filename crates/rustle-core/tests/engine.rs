@@ -257,6 +257,95 @@ fn items_inside_macros() {
 }
 
 #[test]
+fn items_in_labelled_blocks_inside_macros() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub struct S;\nimpl S {\n    variants! {\n        stable: {\n            /// Old.\n            fn poll(&self) -> u8 { 1 }\n        },\n        \
+         unstable: {\n            fn poll(&self) -> u8 { 2 }\n            cfg_rt! { fn deep(&self) {} }\n        }\n    }\n    \
+         fn run(&self) { self.poll(); }\n}\n\
+         variants! {\n    stable => { pub fn free() {} mod inner { pub fn leaf() {} } }\n    #[cfg(test)] unstable => { pub fn checked() {} }\n}\n\
+         odd! {\n    pub Mock<T> { fn mocked(); }\n    impl<A, B> Trait<A, B> for S where { fn hidden() {} } !\n    code: { let x = 1; fn local() {} }\n    #[cfg(test)] const X: u8 = 1;\n    other: { fn later() {} }\n}\n",
+    )])
+    .index();
+    has(
+        &get(&engine, "S::poll"),
+        &[
+            "2 definitions",
+            "src/lib.rs:5-6",
+            "src/lib.rs:9-9",
+            "inside variants!",
+            "            /// Old.\n            fn poll(&self) -> u8 { 1 }",
+            "{ 2 }",
+        ],
+    );
+    has(&get(&engine, "S::deep"), &["inside cfg_rt!"]);
+    has(&get(&engine, "demo::free"), &["pub fn free() {}"]);
+    has(&get(&engine, "demo::inner::leaf"), &["pub fn leaf() {}"]);
+    has(&get(&engine, "checked"), &["cfg(test)"]);
+    assert_eq!(use_lines(&engine, "S::poll"), (vec![13], vec![]));
+    // The attribute belongs to the constant before it.
+    lacks(&get(&engine, "later"), &["cfg(", "not found"]);
+    // Neither a method of some impl nor a function in a block of code is a free function.
+    for name in ["hidden", "local", "mocked"] {
+        has(&get(&engine, name), &["was not found"]);
+    }
+}
+
+#[test]
+fn functions_named_like_their_module() {
+    let engine = Project::new(&[
+        (
+            "src/lib.rs",
+            "pub mod io;\npub mod time;\nfn time_it() { time::now(); }\n",
+        ),
+        (
+            "src/io/mod.rs",
+            "mod flush;\npub use self::flush::{flush, Flush};\nmod seek;\npub use seek::*;\n\
+             fn f() {\n    flush();\n    flush::<u8>();\n    flush::helper();\n    seek();\n}\n",
+        ),
+        (
+            "src/io/flush.rs",
+            "pub struct Flush;\npub fn flush() {}\npub fn helper() {}\n",
+        ),
+        ("src/io/seek.rs", "pub fn seek() {}\n"),
+        ("src/time.rs", "pub fn now() {}\n"),
+        (
+            "tests/io.rs",
+            "use demo::io::flush;\n#[test]\nfn time() {\n    flush();\n}\n",
+        ),
+    ])
+    .index();
+    for path in [
+        "flush",
+        "io::flush",
+        "demo::io::flush",
+        "flush::flush",
+        "demo::io::flush::flush",
+    ] {
+        has(&get(&engine, path), &["pub fn flush() {}"]);
+        // `flush::helper()` and the `mod` line only name the module.
+        assert_eq!(use_lines(&engine, path), (vec![1, 2, 4, 6, 7], vec![]));
+    }
+    has(&get(&engine, "flush"), &["flush is also a module"]);
+    lacks(&get(&engine, "flush::flush"), &["also a module"]);
+    assert_eq!(use_lines(&engine, "seek"), (vec![9], vec![]));
+    // Neither the module here nor one from an earlier glob hides the function.
+    let globs = Project::new(&[(
+        "src/lib.rs",
+        "mod fs {}\nmod os { pub mod fs {} }\nmod imp { pub fn fs() {} }\n\
+         use self::os::*;\nuse self::imp::*;\nfn f() { fs(); }\n",
+    )])
+    .index();
+    assert_eq!(use_lines(&globs, "imp::fs"), (vec![6], vec![]));
+    // Outlines are about modules.
+    for path in ["flush", "io::flush", "demo::io::flush"] {
+        has(&engine.outline(Some(path), false), &["pub fn helper()"]);
+    }
+    // A test with the module's name does not hide the module.
+    has(&get(&engine, "time"), &["demo::time is a module"]);
+}
+
+#[test]
 fn module_files_are_found_the_way_rustc_finds_them() {
     let engine = Project::new(&[
         (
@@ -841,7 +930,9 @@ fn modules_that_glob_import_each_other_are_quick_to_index() {
         for j in (0..16).filter(|j| *j != i) {
             source += &format!("pub use super::m{j}::*;\n");
         }
-        source += &format!("pub struct S{i};\nimpl Missing for S{i} {{}}\n}}\n");
+        source += &format!(
+            "pub struct S{i};\nimpl Missing for S{i} {{}}\nmod sys {{}}\nimpl sys::T {{}}\n}}\n"
+        );
     }
     source += "pub mod last { use super::m0::*; impl S15 { pub fn hit(&self) {} } }\n";
     let engine = Project::new(&[("src/lib.rs", &source)]).index();

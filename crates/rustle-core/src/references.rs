@@ -115,6 +115,7 @@ impl Engine {
             }
             Found::Ambiguous(ids) => {
                 self.write_candidates(&mut out, query, &ids);
+                self.write_module_note(&mut out, query);
                 return self.finish(out);
             }
             Found::Nothing(ids) => {
@@ -137,6 +138,9 @@ impl Engine {
         uses.sort_by_key(|u| (u.file, u.line, u.certainty));
         uses.dedup_by_key(|u| (u.file, u.line));
         self.write_uses(&mut out, &target, uses, limit.max(1));
+        if index.symbols[target.symbols[0]].item.kind != Kind::Mod {
+            self.write_module_note(&mut out, query);
+        }
         self.finish(out)
     }
 
@@ -419,6 +423,14 @@ impl Engine {
 
         if matches!(target.shape, Shape::Free | Shape::Macro) {
             let found = self.index.resolve(module, &path);
+            // In `foo::bar`, `foo` is a module even if a function shares its name.
+            let is_module = is_fn
+                && next == "::"
+                && text(Some(i + 2)) != "<"
+                && found.hits.iter().any(|h| matches!(h, Res::Mod(_)));
+            if is_module {
+                return Verdict::No;
+            }
             if found.rest == 0 && !found.hits.is_empty() {
                 let hit = found
                     .hits

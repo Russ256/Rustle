@@ -101,9 +101,9 @@ pub struct Resolved {
 struct Search<'a> {
     /// Lookups in progress, so that imports that lead back to themselves end.
     active: HashSet<(ModId, &'a str)>,
-    /// Lookups known to find nothing. Without these, modules that glob-import each other
-    /// would be searched once for every route between them.
-    failed: HashSet<(ModId, &'a str)>,
+    /// Lookups known to find nothing, or only the modules given here. Without these, modules
+    /// that glob-import each other would be searched once for every route between them.
+    failed: HashMap<(ModId, &'a str), Vec<Res>>,
     /// `failed`, in the order found.
     failures: Vec<(ModId, &'a str)>,
 }
@@ -224,6 +224,10 @@ pub fn for_each_child_file(
     }
     let file_dir = file.path.parent().unwrap_or(Path::new(""));
     go(scope, file_dir, &child_dir(file), false, exists, f);
+}
+
+fn only_modules(hits: &[Res]) -> bool {
+    hits.iter().all(|r| matches!(r, Res::Mod(_)))
 }
 
 pub struct Unlinked {
@@ -442,8 +446,13 @@ impl Index {
     }
 
     fn lookup<'a>(&'a self, module: ModId, name: &'a str, search: &mut Search<'a>) -> Vec<Res> {
-        if search.failed.contains(&(module, name)) || !search.active.insert((module, name)) {
-            return vec![];
+        if let Some(modules) = search.failed.get(&(module, name)) {
+            return modules.clone();
+        }
+        if !search.active.insert((module, name)) {
+            // In `mod foo; use foo::foo;`, finding `foo` leads back here for the module.
+            let own = self.modules[module].names.get(name);
+            return own.cloned().unwrap_or_default();
         }
         let failures = search.failures.len();
         let m = &self.modules[module];
@@ -454,24 +463,32 @@ impl Index {
                 out.extend(found.hits);
             }
         }
-        if out.is_empty() {
+        // A module does not hide a function that a glob import brings in.
+        if only_modules(&out) {
             for entry in m.uses.iter().filter(|u| u.glob) {
                 let found = self.resolve_inner(module, &entry.path, search);
+                let mut imported = Vec::new();
                 for hit in found.hits {
                     if let Res::Mod(target) = hit
                         && found.rest == 0
                     {
-                        out.extend(self.lookup(target, name, search));
+                        imported.extend(self.lookup(target, name, search));
                     }
                 }
+                // But it does hide other modules.
                 if !out.is_empty() {
+                    imported.retain(|r| !matches!(r, Res::Mod(_)));
+                }
+                out.extend(imported);
+                if !only_modules(&out) {
                     break;
                 }
             }
         }
+        out.dedup();
         search.active.remove(&(module, name));
-        if out.is_empty() {
-            search.failed.insert((module, name));
+        if only_modules(&out) {
+            search.failed.insert((module, name), out.clone());
             search.failures.push((module, name));
         } else {
             // Anything that failed meanwhile may have done so only by leading back here.
@@ -479,7 +496,6 @@ impl Index {
                 search.failed.remove(&failure);
             }
         }
-        out.dedup();
         out
     }
 
