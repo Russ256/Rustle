@@ -543,7 +543,7 @@ fn outlines() {
         &[
             "/// Protects a value.",
             "value: T",
-            "   12      pub fn lock(&self) -> Guard\n",
+            "\n12     pub fn lock(&self) -> Guard\n",
             "fn raw(&self)",
             "impl<T> Debug for Mutex<T>  // src/fmt.rs:3",
             "impl<T> Drop for Mutex<T>",
@@ -570,6 +570,67 @@ fn outlines() {
         &engine.outline(Some("gone.rs"), true),
         &["not part of any crate"],
     );
+}
+
+#[test]
+fn file_outlines_are_brief() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub struct Dot;\nimpl Dot {\n    pub fn each<F>(f: F) where F: Fn() {}\n}\n\
+         impl Iterator for Dot {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { None }\n}\n\
+         impl Copy for Dot where u8: Copy {}\nconst SQL: &str = \"a where b\";\n\
+         #[cfg(test)]\nmod tests {\n    struct Fake;\n    impl Drop for Fake { fn drop(&mut self) {} }\n    \
+         mod inner { fn deep() {} }\n    #[test]\n    fn works() {}\n}\n",
+    )])
+    .index();
+    let text = engine.outline(Some("src/lib.rs"), true);
+    has(
+        &text,
+        &[
+            "\n3     pub fn each<F>(f: F) where …\n",
+            "\n5 impl Iterator for Dot { type Item = u8, next }\n",
+            "\n9 impl Copy for Dot where …\n",
+            "a where b",
+            "mod tests  // 3 items, outline demo::tests  // cfg(test)\n",
+        ],
+    );
+    lacks(&text, &["Fake", "deep", "works"]);
+    // What was left out is one call away.
+    has(
+        &engine.outline(Some("demo::tests"), true),
+        &["struct Fake", "mod inner", "fn works()"],
+    );
+    has(&engine.outline(Some("Dot"), true), &["where F: Fn()"]);
+}
+
+#[test]
+fn files_of_tests_are_listed_in_full() {
+    let engine = Project::new(&[
+        ("src/lib.rs", "#[cfg(test)]\nmod checks;\n"),
+        ("src/checks.rs", "mod inner {\n    fn deep() {}\n}\n"),
+        ("tests/it.rs", "mod helpers {\n    fn help() {}\n}\n"),
+    ])
+    .index();
+    has(&engine.outline(Some("src/checks.rs"), true), &["fn deep()"]);
+    has(&engine.outline(Some("tests/it.rs"), true), &["fn help()"]);
+}
+
+#[test]
+fn answers_several_questions_at_once() {
+    let engine = Project::new(SYNC).index();
+    let ask = |questions: &[&str]| {
+        let questions: Vec<String> = questions.iter().map(|q| q.to_string()).collect();
+        engine.each(&questions, |q| engine.outline(Some(q), true))
+    };
+    has(&ask(&[]), &["list is empty"]);
+    assert_eq!(ask(&["Mutex"]), engine.outline(Some("Mutex"), true));
+    let text = ask(&["Mutex", "gone.rs"]);
+    assert!(text.starts_with("## Mutex\nstruct "), "{text}");
+    has(&text, &["\n\n## gone.rs\n", "not part of any crate"]);
+
+    let long = vec!["x".to_string(); 3];
+    let text = engine.each(&long, |_| "y".repeat(40_000));
+    assert_eq!(text.matches("Left out").count(), 2);
 }
 
 #[test]
