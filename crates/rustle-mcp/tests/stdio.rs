@@ -114,9 +114,15 @@ fn serves_all_four_tools() {
             Some("get_symbols" | "search_symbols")
         );
         assert_eq!(tool["_meta"]["anthropic/alwaysLoad"] == true, always);
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert!(!schema.to_string().contains("null"), "{schema}");
     }
 
-    let (text, _) = client.call("search_symbols", json!({"query": "walk", "kind": ["fn"]}));
+    let (text, _) = client.call(
+        "search_symbols",
+        json!({"queries": ["walk"], "kind": ["fn"]}),
+    );
     assert!(
         text.starts_with("// fn demo::Robot::walk  src/lib.rs:3-3"),
         "{text}"
@@ -128,8 +134,24 @@ fn serves_all_four_tools() {
     );
     let (text, _) = client.call("outline", json!({}));
     assert!(text.starts_with("lib demo"), "{text}");
-    let (text, _) = client.call("find_references", json!({"symbol": "Robot::walk"}));
+    let (text, _) = client.call("find_references", json!({"symbols": ["Robot::walk"]}));
     assert!(text.contains("self.walk()"), "{text}");
+
+    let (text, _) = client.call("search_symbols", json!({"queries": ["walk", "go"]}));
+    assert!(
+        text.contains("## walk\n") && text.contains("## go\n"),
+        "{text}"
+    );
+    // Models sometimes send a bare string, or the singular name.
+    for arguments in [
+        json!({"symbols": "Robot::go"}),
+        json!({"symbol": "Robot::go"}),
+    ] {
+        let (text, is_error) = client.call("get_symbols", arguments);
+        assert!(!is_error && text.contains("fn go"), "{text}");
+    }
+    let (text, _) = client.call("outline", json!({"targets": null}));
+    assert!(text.starts_with("lib demo"), "{text}");
 
     // Edits show up in the next call.
     fs::write(dir.path().join("src/lib.rs"), "pub fn replaced() {}\n").unwrap();

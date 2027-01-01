@@ -543,7 +543,7 @@ fn outlines() {
         &[
             "/// Protects a value.",
             "value: T",
-            "   12      pub fn lock(&self) -> Guard\n",
+            "\n12     pub fn lock(&self) -> Guard\n",
             "fn raw(&self)",
             "impl<T> Debug for Mutex<T>  // src/fmt.rs:3",
             "impl<T> Drop for Mutex<T>",
@@ -570,6 +570,86 @@ fn outlines() {
         &engine.outline(Some("gone.rs"), true),
         &["not part of any crate"],
     );
+}
+
+#[test]
+fn file_outlines_are_brief() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub struct Dot;\nimpl Dot {\n    pub fn each<F>(f: F) where F: Fn() {}\n}\n\
+         impl Iterator for Dot {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { None }\n}\n\
+         impl Copy for Dot where u8: Copy {}\nconst SQL: &str = \"a where b\";\n\
+         #[cfg(test)]\nmod tests {\n    struct Fake;\n    impl Drop for Fake { fn drop(&mut self) {} }\n    \
+         mod inner { fn deep() {} }\n    #[test]\n    fn works() {}\n}\n",
+    )])
+    .index();
+    let text = engine.outline(Some("src/lib.rs"), true);
+    has(
+        &text,
+        &[
+            "\n3     pub fn each<F>(f: F) where …\n",
+            "\n5 impl Iterator for Dot { type Item = u8, next }\n",
+            "\n9 impl Copy for Dot where …\n",
+            "a where b",
+            "mod tests  // 3 items, outline demo::tests  // cfg(test)\n",
+        ],
+    );
+    lacks(&text, &["Fake", "deep", "works"]);
+    // What was left out is one call away.
+    has(
+        &engine.outline(Some("demo::tests"), true),
+        &["struct Fake", "mod inner", "fn works()"],
+    );
+    has(&engine.outline(Some("Dot"), true), &["where F: Fn()"]);
+}
+
+#[test]
+fn only_the_test_twin_of_a_module_is_folded() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "#[cfg(test)]\nmod imp { fn fake() {} }\n#[cfg(not(test))]\nmod imp { pub fn real() {} }\n",
+    )])
+    .index();
+    let text = engine.outline(Some("src/lib.rs"), true);
+    has(
+        &text,
+        &[
+            "2 mod imp  // 1 items, outline demo::imp  // cfg(test)\n",
+            "4 mod imp  // cfg(not(test))\n",
+            "pub fn real()",
+        ],
+    );
+    lacks(&text, &["fake"]);
+}
+
+#[test]
+fn files_of_tests_are_listed_in_full() {
+    let engine = Project::new(&[
+        ("src/lib.rs", "#[cfg(test)]\nmod checks;\n"),
+        ("src/checks.rs", "mod inner {\n    fn deep() {}\n}\n"),
+        ("tests/it.rs", "mod helpers {\n    fn help() {}\n}\n"),
+    ])
+    .index();
+    has(&engine.outline(Some("src/checks.rs"), true), &["fn deep()"]);
+    has(&engine.outline(Some("tests/it.rs"), true), &["fn help()"]);
+}
+
+#[test]
+fn answers_several_questions_at_once() {
+    let engine = Project::new(SYNC).index();
+    let ask = |questions: &[&str]| {
+        let questions: Vec<String> = questions.iter().map(|q| q.to_string()).collect();
+        engine.each(&questions, |q| engine.outline(Some(q), true))
+    };
+    has(&ask(&[]), &["list is empty"]);
+    assert_eq!(ask(&["Mutex"]), engine.outline(Some("Mutex"), true));
+    let text = ask(&["Mutex", "gone.rs"]);
+    assert!(text.starts_with("## Mutex\nstruct "), "{text}");
+    has(&text, &["\n\n## gone.rs\n", "not part of any crate"]);
+
+    let long = vec!["x".to_string(); 3];
+    let text = engine.each(&long, |_| "y".repeat(40_000));
+    assert_eq!(text.matches("Left out").count(), 2);
 }
 
 #[test]
@@ -663,10 +743,10 @@ fn references_use_what_the_source_proves() {
         &text,
         &[
             "demo::a::Job::new: 3 uses",
-            "    3  let j = Job::new();",
-            "    4  let a = a::Alias::new();",
+            "\n  3 let j = Job::new();",
+            "\n  4 let a = a::Alias::new();",
             "println!(\"{}\", Job::new().id)",
-            "fn demo::c::makes  src/c.rs",
+            "\nsrc/c.rs  mod demo::c\nfn makes\n",
         ],
     );
     lacks(&text, &["Other::new", "Vec::new", "// Job", "?"]);
@@ -675,8 +755,8 @@ fn references_use_what_the_source_proves() {
     has(
         &text,
         &[
-            "    7  fn again(&self) { self.run(); }",
-            "    7? j.run();",
+            "\n  7 fn again(&self) { self.run(); }",
+            "\n  7? j.run();",
             "1 certain",
         ],
     );
@@ -754,7 +834,7 @@ fn crates_see_each_other_and_only_their_dependencies() {
     has(&get(&engine, "main"), &["// fn app::bin::app::main"]);
     has(
         &engine.references("helper", 9),
-        &["1 use\n", "fn app::bin::app::main"],
+        &["1 use\n", "app/src/main.rs  mod app::bin::app\nfn main\n"],
     );
     let text = engine.references("Thing::go", 9);
     has(&text, &["app/src/main.rs"]);
@@ -890,12 +970,17 @@ fn windows_line_endings() {
 fn use_lines(engine: &Engine, symbol: &str) -> (Vec<usize>, Vec<usize>) {
     let (mut certain, mut possible) = (vec![], vec![]);
     for line in engine.references(symbol, 200).lines() {
-        let Some((number, _)) = line.get(..6).and_then(|l| l.split_at_checked(5)) else {
-            continue;
+        let number = line.trim_start().split(' ').next().unwrap_or("");
+        let (number, is_possible) = match number.strip_suffix('?') {
+            Some(number) => (number, true),
+            None => (number, false),
         };
-        if let Ok(number) = number.trim().parse() {
-            let mark = line.as_bytes()[5];
-            if mark == b'?' {
+        // The heading also counts the uses: "1 certain. 2 marked ?".
+        if line.contains(" certain. ") {
+            continue;
+        }
+        if let Ok(number) = number.parse() {
+            if is_possible {
                 &mut possible
             } else {
                 &mut certain
@@ -906,6 +991,27 @@ fn use_lines(engine: &Engine, symbol: &str) -> (Vec<usize>, Vec<usize>) {
     certain.sort_unstable();
     possible.sort_unstable();
     (certain, possible)
+}
+
+#[test]
+fn references_name_each_file_once() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub fn go() {}\npub struct Dot;\nimpl Drop for Dot { fn drop(&mut self) { go() } }\n\
+         fn a() { go() }\nfn b() { go() }\nstatic X: () = go();\n",
+    )])
+    .index();
+    let text = engine.references("go", 9);
+    assert_eq!(text.matches("src/lib.rs").count(), 1, "{text}");
+    has(
+        &text,
+        &[
+            "src/lib.rs  mod demo\n",
+            "\nfn <Dot as Drop>::drop\n  3 ",
+            "\nfn a\n  4 ",
+            "\nfn b\n  5 ",
+        ],
+    );
 }
 
 #[test]

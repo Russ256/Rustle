@@ -32,7 +32,43 @@ pub struct SearchOptions {
     pub limit: usize,
 }
 
+/// How much of a signature to show.
+#[derive(Clone, Copy)]
+enum Detail {
+    Full,
+    /// Without the bounds after `where`.
+    Brief,
+}
+
 impl Engine {
+    /// Answers several questions of one sort in one text, each under its own heading. Stops
+    /// adding answers once the text is as long as clients accept.
+    pub fn each(&self, questions: &[String], answer: impl Fn(&str) -> String) -> String {
+        match questions {
+            [] => return self.finish("The list is empty. Name at least one item.\n".into()),
+            [only] => return answer(only),
+            _ => {}
+        }
+        let warning = self.warning();
+        let mut out = String::new();
+        for question in questions {
+            let text = answer(question);
+            let text = text.strip_suffix(&warning).unwrap_or(&text);
+            if !out.is_empty() {
+                out.push('\n');
+                if out.len() + text.len() > MAX_ANSWER_BYTES {
+                    let _ = writeln!(
+                        out,
+                        "## {question}\nLeft out, answer too long. Ask for it separately."
+                    );
+                    continue;
+                }
+            }
+            let _ = write!(out, "## {question}\n{text}");
+        }
+        out + &warning
+    }
+
     pub fn search(&self, query: &str, options: &SearchOptions) -> String {
         let index = &self.index;
         // `tokio::sync::Mutex` searches for `Mutex` under `tokio::sync`.
@@ -621,7 +657,7 @@ impl Engine {
                 _ => format!("{{{}}}", names.join(", ")),
             };
             let prefix: String = prefix.iter().map(|p| format!("{p}::")).collect();
-            let _ = writeln!(out, "{line:>5}  pub use {prefix}{names}");
+            let _ = writeln!(out, "{line} pub use {prefix}{names}");
         }
         let mut hidden = 0;
         for id in &m.items {
@@ -646,7 +682,7 @@ impl Engine {
                 }
                 _ => String::new(),
             };
-            self.write_line(out, *id, &extra, 0);
+            self.write_line(out, *id, &extra, 0, Detail::Brief);
         }
         let foreign: Vec<ImplId> = m
             .impls
@@ -661,7 +697,7 @@ impl Engine {
             .collect();
         for i in &foreign {
             let block = &self.index.impls[*i].block;
-            let _ = writeln!(out, "{:>5}  {}", block.line, clip(&block.header));
+            let _ = writeln!(out, "{} {}", block.line, brief(&block.header));
         }
         if hidden > 0 {
             let _ = writeln!(out, "{hidden} private items hidden.");
@@ -689,20 +725,19 @@ impl Engine {
     }
 
     /// One signature, prefixed with its line number.
-    fn write_line(&self, out: &mut String, id: SymId, extra: &str, indent: usize) {
+    fn write_line(&self, out: &mut String, id: SymId, extra: &str, indent: usize, detail: Detail) {
         let item = &self.index.symbols[id].item;
         let cfg = if item.cfg.is_empty() || indent > 0 {
             String::new()
         } else {
             format!("  // cfg({})", item.cfg.join(", "))
         };
-        let _ = writeln!(
-            out,
-            "{:>5}  {:indent$}{}{extra}{cfg}",
-            item.line,
-            "",
-            clip(&item.signature)
-        );
+        // The value of a constant can contain anything, including " where ".
+        let signature = match (detail, item.kind) {
+            (Detail::Full, _) | (_, Kind::Const | Kind::Static) => clip(&item.signature),
+            (Detail::Brief, _) => brief(&item.signature),
+        };
+        let _ = writeln!(out, "{} {:indent$}{signature}{extra}{cfg}", item.line, "");
     }
 
     fn outline_type(&self, out: &mut String, id: SymId, include_private: bool) {
@@ -719,18 +754,18 @@ impl Engine {
         if let Some(line) = item.doc.lines().find(|l| !l.is_empty()) {
             let _ = writeln!(out, "    /// {}", clip(line));
         }
-        self.write_line(out, id, "", 0);
+        self.write_line(out, id, "", 0, Detail::Full);
         for member in &item.members {
             if !include_private && member.vis != Vis::Public {
                 continue;
             }
-            let _ = writeln!(out, "{:>5}      {}", member.line, clip(&member.signature));
+            let _ = writeln!(out, "{}     {}", member.line, clip(&member.signature));
         }
         if item.kind == Kind::Trait {
             for (other, s) in self.index.symbols.iter().enumerate() {
                 if s.owner == Owner::Trait(id) {
                     let extra = if s.item.has_body { "  // provided" } else { "" };
-                    self.write_line(out, other, extra, 4);
+                    self.write_line(out, other, extra, 4, Detail::Full);
                 }
             }
             self.write_implementors(out, id);
@@ -810,32 +845,69 @@ impl Engine {
             out.push('\n');
             // The trait already says what these look like.
             if block.block.trait_text.is_some() {
-                let names: Vec<&str> = block
-                    .items
-                    .iter()
-                    .map(|id| &self.index.symbols[*id].item)
-                    .map(|item| {
-                        if item.kind == Kind::Type {
-                            &item.signature
-                        } else {
-                            &item.name
-                        }
-                    })
-                    .map(String::as_str)
-                    .collect();
+                let names = self.item_names(&block.items);
                 if !names.is_empty() {
-                    let _ = writeln!(out, "           {}", clip(&names.join(", ")));
+                    let _ = writeln!(out, "    {}", clip(&names));
                 }
                 continue;
             }
             for id in &block.items {
                 if include_private || self.index.symbols[*id].item.vis == Vis::Public {
-                    self.write_line(out, *id, "", 4);
+                    self.write_line(out, *id, "", 4, Detail::Full);
                 }
             }
         }
     }
 
+    /// The names of a trait impl's items. The trait says what they look like.
+    fn item_names(&self, ids: &[SymId]) -> String {
+        let names: Vec<&str> = ids
+            .iter()
+            .map(|id| &self.index.symbols[*id].item)
+            .map(|item| match item.kind {
+                Kind::Type => item.signature.as_str(),
+                _ => item.name.as_str(),
+            })
+            .collect();
+        names.join(", ")
+    }
+
+    /// Whether a module is, or is inside, an inline test module of a file that is not itself
+    /// test code.
+    fn in_test_module(&self, mut module: ModId) -> bool {
+        let modules = &self.index.modules;
+        while modules[module].inline.is_some() {
+            let Some(parent) = modules[module].parent else {
+                break;
+            };
+            if modules[module].is_test && !modules[parent].is_test {
+                return true;
+            }
+            module = parent;
+        }
+        false
+    }
+
+    /// For a test module that `outline_file` does not open, how to see inside.
+    fn test_module_note(&self, id: SymId) -> String {
+        let symbol = &self.index.symbols[id];
+        // By place, not name: `mod imp` can exist once for tests and once for real.
+        let children = &self.index.modules[symbol.module].children;
+        let child = children.iter().find(|(_, child)| {
+            self.index.modules[*child].inline == Some(symbol.item.span)
+                && self.in_test_module(*child)
+        });
+        match child {
+            Some((_, child)) if symbol.item.kind == Kind::Mod => {
+                let module = &self.index.modules[*child];
+                format!("  // {} items, outline {}", module.items.len(), module.path)
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Lists a file, leaving out what matters least for finding an item in it: bounds after
+    /// `where`, the signatures a trait dictates, and the contents of test modules.
     fn outline_file(&self, out: &mut String, file: FileId, include_private: bool) {
         let f = &self.index.files[file];
         let module = &self.index.modules[f.module];
@@ -849,12 +921,15 @@ impl Engine {
         }
         let mut entries: Vec<(usize, Entry)> = Vec::new();
         for (id, s) in self.index.symbols.iter().enumerate() {
-            if s.file == file && !matches!(s.owner, Owner::Impl(_)) {
+            if s.file == file
+                && !matches!(s.owner, Owner::Impl(_))
+                && !self.in_test_module(s.module)
+            {
                 entries.push((s.item.span.start, Entry::Item(id)));
             }
         }
         for (id, i) in self.index.impls.iter().enumerate() {
-            if i.file == file {
+            if i.file == file && !self.in_test_module(i.module) {
                 entries.push((i.block.span.start, Entry::Impl(id)));
             }
         }
@@ -880,21 +955,32 @@ impl Engine {
                         continue;
                     }
                     let nested = if self.index.is_method(id) { 4 } else { 0 };
-                    self.write_line(out, id, "", depth(s.module) + nested);
+                    let indent = depth(s.module) + nested;
+                    let extra = self.test_module_note(id);
+                    self.write_line(out, id, &extra, indent, Detail::Brief);
                 }
                 Entry::Impl(id) => {
                     let block = &self.index.impls[id];
                     let indent = depth(block.module);
-                    let _ = writeln!(
+                    let _ = write!(
                         out,
-                        "{:>5}  {:indent$}{}",
+                        "{} {:indent$}{}",
                         block.block.line,
                         "",
-                        clip(&block.block.header)
+                        brief(&block.block.header)
                     );
+                    if block.block.trait_text.is_some() {
+                        let names = self.item_names(&block.items);
+                        if !names.is_empty() {
+                            let _ = write!(out, " {{ {} }}", clip(&names));
+                        }
+                        out.push('\n');
+                        continue;
+                    }
+                    out.push('\n');
                     for item in &block.items {
                         if include_private || self.index.symbols[*item].item.vis == Vis::Public {
-                            self.write_line(out, *item, "", indent + 4);
+                            self.write_line(out, *item, "", indent + 4, Detail::Brief);
                         } else {
                             hidden += 1;
                         }
@@ -920,14 +1006,25 @@ impl Engine {
             out.truncate(end);
             out.push_str("\n… cut, answer too long. Ask for something narrower.\n");
         }
-        if let Some(error) = &self.manifest_error {
-            let first = error.lines().next().unwrap_or("");
-            let _ = writeln!(
-                out,
-                "Warning: the workspace could not be reloaded ({first}). Crates may be out of date."
-            );
-        }
-        out
+        out + &self.warning()
+    }
+
+    fn warning(&self) -> String {
+        let Some(error) = &self.manifest_error else {
+            return String::new();
+        };
+        let first = error.lines().next().unwrap_or("");
+        format!(
+            "Warning: the workspace could not be reloaded ({first}). Crates may be out of date.\n"
+        )
+    }
+}
+
+/// A signature without the bounds after `where`.
+fn brief(signature: &str) -> String {
+    match signature.split_once(" where ") {
+        Some((start, _)) => format!("{} where …", clip(start)),
+        None => clip(signature),
     }
 }
 

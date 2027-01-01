@@ -8,14 +8,15 @@ use std::{
 use anyhow::Result;
 use rmcp::{
     ServerHandler, ServiceExt,
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock, MetaObject},
+    handler::server::{common::schema_for_type, wrapper::Parameters},
+    model::{CallToolResult, ContentBlock, JsonObject, MetaObject},
     schemars::JsonSchema,
     tool, tool_handler, tool_router,
     transport::stdio,
 };
 use rustle_core::{Engine, SearchOptions};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 pub const SEARCH_LIMIT: usize = 10;
 const MAX_SEARCH_LIMIT: usize = 50;
@@ -57,41 +58,84 @@ impl From<Kind> for rustle_core::Kind {
 
 #[derive(Deserialize, JsonSchema)]
 struct SearchArgs {
-    /// Name, part of a name, or words describing the item, e.g. "spawn_blocking" or "parse glob".
-    query: String,
-    /// Only return these kinds of item. Methods are "fn".
+    /// Each a name, part of one, or words describing the item, e.g. ["spawn_blocking", "parse glob"].
+    #[serde(alias = "query", deserialize_with = "one_or_more")]
+    queries: Vec<String>,
+    /// Methods are "fn".
     kind: Option<Vec<Kind>>,
-    /// Only search under this module path or file path, e.g. "tokio::sync" or "src/net/".
+    /// Module or file path to search under, e.g. "tokio::sync" or "src/net/".
     within: Option<String>,
-    /// Include tests and benches. Default false.
     include_tests: Option<bool>,
-    /// Maximum results. Default 10, at most 50.
+    /// Results per query. Default 10, at most 50.
     limit: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct GetArgs {
-    /// One or more symbol paths, e.g. ["tokio::sync::Mutex::lock"]. A shorter suffix such as
-    /// "Mutex::lock" works when it is unambiguous.
+    /// e.g. ["tokio::sync::Mutex::lock", "Notify"]. Unambiguous endings are enough.
+    #[serde(alias = "symbol", deserialize_with = "one_or_more")]
     symbols: Vec<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct OutlineArgs {
-    /// Module path, type or trait path, or .rs file path. Omit for a map of the workspace's
-    /// crates and top-level modules.
-    target: Option<String>,
-    /// Include private items. Default true.
+    /// .rs files, modules, types or traits. Omit for a map of the workspace.
+    #[serde(default, alias = "target", deserialize_with = "one_or_more")]
+    targets: Vec<String>,
+    /// Default true.
     include_private: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 struct RefArgs {
-    /// Symbol path, as returned by search_symbols. Fields and enum variants work too, e.g.
-    /// "Config::path".
-    symbol: String,
-    /// Maximum results. Default 30, at most 200.
+    /// Symbol paths, also of fields and variants, e.g. ["Config::path"].
+    #[serde(alias = "symbol", deserialize_with = "one_or_more")]
+    symbols: Vec<String>,
+    /// Results per symbol. Default 30, at most 200.
     limit: Option<usize>,
+}
+
+/// Accepts a bare string, or nothing, where the schema asks for a list. Models send both.
+fn one_or_more<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Many(Vec<String>),
+        One(String),
+        Nothing(()),
+    }
+    Ok(match Input::deserialize(deserializer)? {
+        Input::Many(list) => list,
+        Input::One(one) => vec![one],
+        Input::Nothing(()) => vec![],
+    })
+}
+
+/// The schema of a tool's input, without the parts that tell a model nothing. Every request a
+/// client makes carries these schemas.
+fn schema<T: JsonSchema + 'static>() -> Arc<JsonObject> {
+    let mut schema = (*schema_for_type::<T>()).clone();
+    for key in ["$schema", "title", "description"] {
+        schema.remove(key);
+    }
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
+    for property in properties.into_iter().flat_map(|p| p.values_mut()) {
+        let Some(property) = property.as_object_mut() else {
+            continue;
+        };
+        property.remove("format");
+        property.remove("minimum");
+        property.remove("default");
+        // Optional arguments are the ones that `required` leaves out.
+        if let Some(Value::Array(types)) = property.get_mut("type") {
+            types.retain(|t| t != "null");
+            if let [only] = types.as_slice() {
+                let only = only.clone();
+                property.insert("type".into(), only);
+            }
+        }
+    }
+    Arc::new(schema)
 }
 
 #[derive(Clone)]
@@ -144,7 +188,8 @@ impl Rustle {
 #[tool_router]
 impl Rustle {
     #[tool(
-        description = "Find Rust functions, methods, structs, enums, traits, macros and other items by name or by words in their name, signature or doc comment. Returns each match's path, signature and file:line. If one match is clearly meant, its source is included, so there is no need to call get_symbols for it. Use this instead of grep to find where something is defined.",
+        description = "Find Rust items by name, or by words in their name, signature or docs. Use before grep to find where something is defined or what does a job. Shows the source of a clear match, and the signature and file:line of others.",
+        input_schema = schema::<SearchArgs>(),
         annotations(read_only_hint = true, open_world_hint = false),
         meta = always_load()
     )]
@@ -160,12 +205,13 @@ impl Rustle {
             include_tests: a.include_tests.unwrap_or(false),
             limit: a.limit.unwrap_or(SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT),
         };
-        self.with_engine(move |e| e.search(&a.query, &options))
+        self.with_engine(move |e| e.each(&a.queries, |q| e.search(q, &options)))
             .await
     }
 
     #[tool(
-        description = "Get the exact source of one or more Rust items by path, with their doc comments, attributes and enclosing impl header. Use this instead of reading a whole file. Pass several paths in one call when you need several items.",
+        description = "Get the exact source of Rust items by path. Use instead of reading files. Ask for every item you need in one call.",
+        input_schema = schema::<GetArgs>(),
         annotations(read_only_hint = true, open_world_hint = false),
         meta = always_load()
     )]
@@ -174,16 +220,22 @@ impl Rustle {
     }
 
     #[tool(
-        description = "List what a Rust module, file, type or trait contains, as signatures without bodies. For a type, gathers its fields and the methods from every impl block in the workspace. Use this to understand an API or a file before reading any of it.",
+        description = "List the signatures in a Rust file, module, type or trait. A type comes with its methods and trait impls from the whole workspace, a trait with the types that implement it. Use before reading a file.",
+        input_schema = schema::<OutlineArgs>(),
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn outline(&self, Parameters(a): Parameters<OutlineArgs>) -> CallToolResult {
-        self.with_engine(move |e| e.outline(a.target.as_deref(), a.include_private.unwrap_or(true)))
-            .await
+        let private = a.include_private.unwrap_or(true);
+        self.with_engine(move |e| match a.targets.as_slice() {
+            [] => e.outline(None, private),
+            targets => e.each(targets, |t| e.outline(Some(t), private)),
+        })
+        .await
     }
 
     #[tool(
-        description = "Find where a Rust item is used, grouped by the function that uses it. Follows imports but does not infer types, so uses that match by name only are marked with a question mark.",
+        description = "Find what uses Rust items, grouped by the function that does. Use before grep to find callers. `?` marks uses matched by name only.",
+        input_schema = schema::<RefArgs>(),
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn find_references(&self, Parameters(a): Parameters<RefArgs>) -> CallToolResult {
@@ -191,7 +243,7 @@ impl Rustle {
             .limit
             .unwrap_or(REFERENCE_LIMIT)
             .clamp(1, MAX_REFERENCE_LIMIT);
-        self.with_engine(move |e| e.references(&a.symbol, limit))
+        self.with_engine(move |e| e.each(&a.symbols, |s| e.references(s, limit)))
             .await
     }
 }
@@ -199,7 +251,7 @@ impl Rustle {
 #[tool_handler(
     name = "rustle",
     version = "0.1.0",
-    instructions = "Symbol index of this Rust workspace, always current with the files on disk. To find or read Rust code, use search_symbols, then get_symbols, instead of grep and whole-file reads. Use outline to see a module's or type's API. Read a file directly only when you need text that is not inside an item."
+    instructions = "Index of this workspace's Rust code, always current with the files on disk. For Rust, use these tools before grep or reading files. Every tool takes a list: look up everything you need in one call. Use grep for text inside function bodies, strings and comments."
 )]
 impl ServerHandler for Rustle {}
 
