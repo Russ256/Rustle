@@ -588,12 +588,49 @@ fn outlines_traits() {
         &[
             "fn area(&self, scale: u32) -> f64\n",
             "fn name(&self) -> String  // provided",
-            "Implemented by 2 types:\nsrc/lib.rs: 10 Dot, 11 Vec<u8>\n2 more in tests.\n",
+            "Implemented by 2 types:\nsrc/lib.rs: 10 Dot, 11 Vec<u8>\nAnd by 2 types in tests.\n",
         ],
     );
     has(
         &engine.outline(Some("Vec"), true),
         &["defined elsewhere", "impl Shape for Vec<u8>"],
+    );
+}
+
+#[test]
+fn implementors_that_share_a_name_or_are_tests() {
+    let engine = Project::new(&[
+        (
+            "src/lib.rs",
+            "pub trait Shape {}\nmod a;\nmod b;\npub trait Into2<T> {}\n",
+        ),
+        (
+            "src/a.rs",
+            "struct Error;\nimpl crate::Shape for Error {}\n",
+        ),
+        (
+            "src/b.rs",
+            "struct Error;\nimpl crate::Shape for Error {}\n\
+             mod inner {\n    struct Error;\n    impl crate::Shape for Error {}\n}\n\
+             impl crate::Into2<u8> for Error {}\nimpl crate::Into2<u16> for Error {}\n",
+        ),
+        (
+            "tests/it.rs",
+            "trait Fake {}\nstruct One;\nimpl Fake for One {}\nimpl demo::Shape for One {}\n",
+        ),
+    ])
+    .index();
+    has(
+        &engine.outline(Some("Shape"), true),
+        &["by 3 types:\nsrc/a.rs: 2 Error\nsrc/b.rs: 2 Error, 5 Error\nAnd by 1 types in tests.\n"],
+    );
+    has(
+        &engine.outline(Some("Into2"), true),
+        &["by 1 types:\nsrc/b.rs: 7 Error\n"],
+    );
+    has(
+        &engine.outline(Some("Fake"), true),
+        &["by 1 types:\ntests/it.rs: 3 One\n"],
     );
 }
 

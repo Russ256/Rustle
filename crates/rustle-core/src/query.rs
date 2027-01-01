@@ -733,7 +733,7 @@ impl Engine {
                     self.write_line(out, other, extra, 4);
                 }
             }
-            self.write_implementors(out, &symbol.path);
+            self.write_implementors(out, id);
         }
         let impls = self
             .index
@@ -750,22 +750,21 @@ impl Engine {
     }
 
     /// Lists the types that implement a trait, by file, each with the line of its impl.
-    fn write_implementors(&self, out: &mut String, trait_path: &str) {
-        let impls = self.index.impls.iter();
-        let (tests, mut impls): (Vec<_>, Vec<_>) = impls
-            .filter(|i| i.trait_path.as_deref() == Some(trait_path))
-            .partition(|i| i.block.is_test);
-        let count = |impls: &[&Impl]| {
-            let types: HashSet<&str> = impls.iter().map(|i| i.block.self_text.as_str()).collect();
-            types.len()
-        };
-        if !impls.is_empty() {
-            let _ = writeln!(out, "Implemented by {} types:", count(&impls));
-        }
+    fn write_implementors(&self, out: &mut String, id: SymId) {
+        let path = self.index.symbols[id].path.as_str();
+        let mut impls: Vec<&Impl> = self.index.impls.iter().collect();
+        impls.retain(|i| i.trait_path.as_deref() == Some(path));
         impls.sort_by_key(|i| (&self.index.files[i.file].shown, i.block.line));
-        // A type can implement a generic trait many times.
+        // A type can implement a generic trait many times. Different types can share a name.
         let mut seen = HashSet::new();
-        impls.retain(|i| seen.insert((i.file, i.block.self_text.as_str())));
+        impls.retain(|i| seen.insert((&i.type_path, &i.block.self_text)));
+        // For a trait in test code, its types there are what matters.
+        let all = self.index.is_test(&self.ws, id);
+        let (impls, tests): (Vec<_>, Vec<_>) =
+            impls.into_iter().partition(|i| all || !i.block.is_test);
+        if !impls.is_empty() {
+            let _ = writeln!(out, "Implemented by {} types:", impls.len());
+        }
         let shown = &impls[..impls.len().min(MAX_IMPLEMENTORS)];
         for group in shown.chunk_by(|a, b| a.file == b.file) {
             let types: Vec<String> = group
@@ -779,7 +778,12 @@ impl Engine {
             let _ = writeln!(out, "{} more.", impls.len() - shown.len());
         }
         if !tests.is_empty() {
-            let _ = writeln!(out, "{} more in tests.", count(&tests));
+            let more = if impls.is_empty() {
+                "Implemented by"
+            } else {
+                "And by"
+            };
+            let _ = writeln!(out, "{more} {} types in tests.", tests.len());
         }
     }
 
