@@ -950,3 +950,48 @@ fn exported_macros_live_at_the_crate_root() {
     has(&text, &["macro demo::mine  src/lib.rs:3"]);
     lacks(&text, &["exported as"]);
 }
+
+#[test]
+fn references_through_imports_inside_functions() {
+    let engine = Project::new(&[
+        (
+            "src/lib.rs",
+            "mod a;\nmod b;\nmod c;\n",
+        ),
+        (
+            "src/a.rs",
+            "pub struct Sep { pub size: u8 }\nimpl Sep { pub fn new() {} }\npub fn run() {}\n",
+        ),
+        (
+            "src/b.rs",
+            "pub struct Other;\nimpl Other { pub fn new() {} }\npub fn run() {}\n",
+        ),
+        (
+            "src/c.rs",
+            "use crate::b::run;\n\
+             fn f() {\n    use crate::a::Sep as S;\n    S::new();\n    S { size: 1 };\n\
+             {\n        use crate::b::Other as S;\n        S::new();\n    }\n}\n\
+             fn g() {\n    S::new();\n    run();\n}\n\
+             fn h() {\n    use crate::{a::{self, run}, b};\n    run();\n    a::run();\n    b::run();\n}\n\
+             wrap! { fn i() {\n    use crate::a::Sep as T;\n    T::new();\n} }\n",
+        ),
+    ])
+    .index();
+    assert_eq!(use_lines(&engine, "Sep::new"), (vec![4, 23], vec![]));
+    assert_eq!(use_lines(&engine, "Other::new"), (vec![8], vec![]));
+    assert_eq!(use_lines(&engine, "Sep::size"), (vec![5], vec![]));
+    assert_eq!(use_lines(&engine, "a::run"), (vec![16, 17, 18], vec![]));
+    assert_eq!(use_lines(&engine, "b::run"), (vec![1, 13, 19], vec![]));
+}
+
+#[test]
+fn paths_before_a_colon_in_macros_are_uses() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub mod io { pub struct Stdin; }\n\
+         check!(crate::io::Stdin: Send & Sync);\n\
+         fn f(Stdin: u8) {}\n",
+    )])
+    .index();
+    assert_eq!(use_lines(&engine, "Stdin"), (vec![2], vec![]));
+}
