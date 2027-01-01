@@ -612,7 +612,7 @@ fn implementors_that_share_a_name_or_are_tests() {
             "src/b.rs",
             "struct Error;\nimpl crate::Shape for Error {}\n\
              mod inner {\n    struct Error;\n    impl crate::Shape for Error {}\n}\n\
-             impl crate::Into2<u8> for Error {}\nimpl crate::Into2<u16> for Error {}\n",
+             #[cfg(test)] impl crate::Into2<u8> for Error {}\nimpl crate::Into2<u16> for Error {}\n",
         ),
         (
             "tests/it.rs",
@@ -626,7 +626,7 @@ fn implementors_that_share_a_name_or_are_tests() {
     );
     has(
         &engine.outline(Some("Into2"), true),
-        &["by 1 types:\nsrc/b.rs: 7 Error\n"],
+        &["by 1 types:\nsrc/b.rs: 8 Error\n"],
     );
     has(
         &engine.outline(Some("Fake"), true),

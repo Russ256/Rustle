@@ -754,14 +754,18 @@ impl Engine {
         let path = self.index.symbols[id].path.as_str();
         let mut impls: Vec<&Impl> = self.index.impls.iter().collect();
         impls.retain(|i| i.trait_path.as_deref() == Some(path));
-        impls.sort_by_key(|i| (&self.index.files[i.file].shown, i.block.line));
+        // For a trait in test code, its types there are what matters.
+        let all = self.index.is_test(&self.ws, id);
+        let is_extra = |i: &Impl| !all && i.block.is_test;
+        // Tests last, so that a type with impls in both counts as real code.
+        impls.sort_by_key(|i| {
+            let file = &self.index.files[i.file].shown;
+            (is_extra(i), file, i.block.line)
+        });
         // A type can implement a generic trait many times. Different types can share a name.
         let mut seen = HashSet::new();
         impls.retain(|i| seen.insert((&i.type_path, &i.block.self_text)));
-        // For a trait in test code, its types there are what matters.
-        let all = self.index.is_test(&self.ws, id);
-        let (impls, tests): (Vec<_>, Vec<_>) =
-            impls.into_iter().partition(|i| all || !i.block.is_test);
+        let (tests, impls): (Vec<_>, Vec<_>) = impls.into_iter().partition(|i| is_extra(i));
         if !impls.is_empty() {
             let _ = writeln!(out, "Implemented by {} types:", impls.len());
         }
