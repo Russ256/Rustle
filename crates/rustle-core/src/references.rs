@@ -3,7 +3,7 @@
 //! Types are not inferred, so `x.lock()` cannot be tied to one `lock` method. Such uses
 //! are reported as possible. Uses that provably mean something else are dropped.
 
-use std::{cmp::Ordering, collections::BTreeMap, fmt::Write, ops::Range};
+use std::{collections::BTreeMap, fmt::Write, ops::Range};
 
 use rayon::prelude::*;
 
@@ -595,33 +595,98 @@ impl Engine {
         module: ModId,
         path: &[String],
     ) -> Resolved {
-        let in_scope = locals
+        let mut in_scope: Vec<&LocalImport> = locals
             .iter()
-            .filter(|l| path.first() == Some(&l.alias) && l.applies_at(i));
-        // Scopes around `i` are nested, so the one that starts last is the innermost.
-        let innermost = in_scope.clone().map(|l| l.scope.start).max();
-        // `use log::{self, log}` binds one name twice, to a module and to a function.
-        let found: Vec<Resolved> = in_scope
-            .filter(|l| Some(l.scope.start) == innermost)
-            .map(|import| {
-                let full = [&import.path[..], &path[1..]].concat();
-                self.index.resolve(module, &full)
-            })
+            .filter(|l| path.first() == Some(&l.alias) && l.applies_at(i))
             .collect();
-        if found.is_empty() {
+        if in_scope.is_empty() {
             return self.index.resolve(module, path);
         }
-        let found = found.into_iter().filter(|f| !f.hits.is_empty());
-        found
-            .reduce(|mut a, b| match a.rest.cmp(&b.rest) {
-                Ordering::Less => a,
-                Ordering::Greater => b,
-                Ordering::Equal => {
-                    a.hits.extend(b.hits);
-                    a
+        // Scopes around `i` are nested, so the one that starts last is the innermost.
+        in_scope.sort_by_key(|l| std::cmp::Reverse(l.scope.start));
+        // A name can mean a module, a function and a macro at once, and an import hides only
+        // what it brings in itself: after `use crate::log;`, `log()` may be a function that
+        // the module imports. So look further out for what is still missing.
+        let mut hits: Vec<Res> = Vec::new();
+        let mut hidden = Names::default();
+        for scope in in_scope.chunk_by(|a, b| a.scope == b.scope) {
+            let mut here = Names::default();
+            for import in scope {
+                let found = self.index.resolve(module, &import.path);
+                if found.rest > 0 || found.hits.is_empty() {
+                    // An enum variant, or something unknown. Go by this import alone.
+                    let full = [&import.path[..], &path[1..]].concat();
+                    return self.index.resolve(module, &full);
                 }
-            })
-            .unwrap_or_default()
+                for hit in found.hits {
+                    let names = self.names(hit);
+                    if !hidden.covers(names) {
+                        hits.push(hit);
+                    }
+                    here = here.with(names);
+                }
+            }
+            hidden = hidden.with(here);
+        }
+        if path.len() == 1 {
+            let outer = self.index.resolve(module, path);
+            if outer.rest == 0 {
+                let outer = outer.hits.into_iter();
+                hits.extend(outer.filter(|h| !hidden.covers(self.names(*h))));
+            }
+            return Resolved { hits, rest: 0 };
+        }
+        // Only modules and types can come before `::`.
+        if !hidden.types {
+            return self.index.resolve(module, path);
+        }
+        let mut out = Resolved::default();
+        for hit in hits.into_iter().filter(|h| self.names(*h).types) {
+            match hit {
+                Res::Mod(m) => {
+                    let rest = [&["self".to_string()], &path[1..]].concat();
+                    let found = self.index.resolve(m, &rest);
+                    if out.hits.is_empty() || found.rest < out.rest {
+                        out = found;
+                    } else if found.rest == out.rest {
+                        out.hits.extend(found.hits);
+                    }
+                }
+                _ if out.hits.is_empty() => {
+                    out = Resolved {
+                        hits: vec![hit],
+                        rest: if hit == Res::External {
+                            0
+                        } else {
+                            path.len() - 1
+                        },
+                    };
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The kinds of name that `hit` takes up.
+    fn names(&self, hit: Res) -> Names {
+        let kind = match hit {
+            Res::Mod(_) => Kind::Mod,
+            Res::Sym(id) => self.index.symbols[id].item.kind,
+            Res::External => {
+                return Names {
+                    types: true,
+                    values: true,
+                    macros: true,
+                };
+            }
+        };
+        Names {
+            types: !matches!(kind, Kind::Fn | Kind::Const | Kind::Static | Kind::Macro),
+            // `struct Foo;` and `struct Foo(u8);` are values too.
+            values: matches!(kind, Kind::Fn | Kind::Const | Kind::Static | Kind::Struct),
+            macros: kind == Kind::Macro,
+        }
     }
 
     fn has_variant_glob(&self, module: ModId, owner: Option<&str>) -> bool {
@@ -694,6 +759,30 @@ struct LocalImport {
     scope: Range<usize>,
     /// Modules in that block, which do not see its imports.
     modules: Vec<Range<usize>>,
+}
+
+/// Rust keeps types, values and macros apart, so one name can stand for one of each.
+#[derive(Debug, Default, Clone, Copy)]
+struct Names {
+    types: bool,
+    values: bool,
+    macros: bool,
+}
+
+impl Names {
+    fn with(self, other: Names) -> Names {
+        Names {
+            types: self.types || other.types,
+            values: self.values || other.values,
+            macros: self.macros || other.macros,
+        }
+    }
+
+    fn covers(self, other: Names) -> bool {
+        (self.types || !other.types)
+            && (self.values || !other.values)
+            && (self.macros || !other.macros)
+    }
 }
 
 impl LocalImport {

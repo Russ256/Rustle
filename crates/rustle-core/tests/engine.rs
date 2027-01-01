@@ -1080,6 +1080,19 @@ fn imports_inside_functions_keep_to_their_scope_and_names() {
     );
     assert_eq!(use_lines(&engine, "log::init"), (vec![14, 19], vec![]));
 
+    // An import of a module does not hide a function, nor the other way round.
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub mod log { pub fn log() {} }\npub mod a { pub fn run() {} }\n\
+         pub mod b {\n    use crate::log::log;\n    mod run { pub fn helper() {} }\n\
+         fn f() {\n        use crate::log;\n        log();\n    }\n\
+         fn g() {\n        use crate::a::run;\n        run();\n        run::helper();\n    }\n\
+         fn h() {\n        use crate::a::run as log;\n        log();\n    }\n}\n",
+    )])
+    .index();
+    assert_eq!(use_lines(&engine, "run::helper"), (vec![13], vec![]));
+    assert_eq!(use_lines(&engine, "log::log"), (vec![4, 8], vec![]));
+    assert_eq!(use_lines(&engine, "a::run"), (vec![11, 12, 16], vec![]));
     // An unfinished `use` does not take in the code after it.
     let engine = Project::new(&[(
         "src/lib.rs",
