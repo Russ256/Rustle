@@ -587,9 +587,6 @@ impl Engine {
         if matches!(before, Some("struct" | "union" | "enum")) {
             return None;
         }
-        if path == ["Self"] {
-            return self.self_type(module, tokens[i].offset).map(str::to_string);
-        }
         // `fn f() -> Foo { name }` returns a variable.
         let mut start = last.saturating_sub(2 * (path.len() - 1));
         while start > 0
@@ -600,6 +597,9 @@ impl Engine {
         }
         if start > 0 && tokens[start - 1].text == "->" {
             return None;
+        }
+        if path == ["Self"] {
+            return self.self_type(module, tokens[i].offset).map(str::to_string);
         }
         let found = self.index.resolve(module, &path);
         found.hits.iter().find_map(|h| match h {
@@ -655,19 +655,32 @@ fn local_binding(tokens: &[Token<'_>], i: usize) -> Option<Local> {
     let mut closed = 0usize;
     // A `let` takes effect after its `;`, so `let x = x();` calls the function.
     let mut after_statement = false;
+    // Whether the walk has just left a body, so that parameters of its function apply. Those
+    // of a function that merely comes earlier in the file do not.
+    let mut in_body = false;
+    let mut brackets = 0usize;
     for at in (0..i).rev() {
         match tokens[at].text {
-            "}" => closed += 1,
+            "}" => {
+                in_body &= closed > 0;
+                closed += 1;
+            }
             "{" if closed > 0 => closed -= 1,
-            "{" => after_statement = false,
-            ";" if closed == 0 => after_statement = true,
+            "{" => (after_statement, in_body) = (false, true),
+            "]" => brackets += 1,
+            "[" => brackets = brackets.saturating_sub(1),
+            ";" if closed == 0 && brackets == 0 => (after_statement, in_body) = (true, false),
+            // The value of a constant cannot use the variables around it.
+            "const" | "static" if closed == 0 && !after_statement && is_constant(tokens, at) => {
+                break;
+            }
             // The start of the function, unless it is a type such as `fn(u8)`.
             "fn" if closed == 0 && tokens[at + 1].kind == TokenKind::Word => break,
             text if text == name && closed == 0 && tokens[at].kind == TokenKind::Word => {
                 match binding_at(tokens, at) {
                     Some(Binding::Let) if after_statement => return Some(Local::Certain),
-                    Some(Binding::Parameter) => return Some(Local::Certain),
-                    Some(Binding::Let) | None => {}
+                    Some(Binding::Parameter) if in_body => return Some(Local::Certain),
+                    Some(Binding::Let | Binding::Parameter) | None => {}
                     Some(Binding::Closure | Binding::Pattern) => possible = Some(Local::Possible),
                 }
             }
@@ -675,6 +688,17 @@ fn local_binding(tokens: &[Token<'_>], i: usize) -> Option<Local> {
         }
     }
     possible
+}
+
+/// Whether the `const` or `static` at `i` starts an item, unlike those in `*const T`,
+/// `const fn` and `const { … }`.
+fn is_constant(tokens: &[Token<'_>], i: usize) -> bool {
+    let next = tokens.get(i + 1).map_or("", |t| t.text);
+    !is_pointer(tokens, i)
+        && !matches!(
+            next,
+            "fn" | "unsafe" | "async" | "extern" | "move" | "{" | "|"
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -706,8 +730,14 @@ fn binding_at(tokens: &[Token<'_>], i: usize) -> Option<Binding> {
     if is_closure_parameter(tokens, i) {
         return Some(Binding::Closure);
     }
-    // Not `Foo { a: 1, name: 2 }`.
-    if next == ":" && matches!(before, "(" | ",") && enclosing_brace(tokens, i).is_none() {
+    // Not `Foo { a: 1, name: 2 }` or the type `fn(name: T)`.
+    let opens_parameters = |open: usize| {
+        tokens[open].text == "(" && open.checked_sub(1).is_none_or(|b| tokens[b].text != "fn")
+    };
+    if next == ":"
+        && matches!(before, "(" | ",")
+        && enclosing_bracket(tokens, i).is_some_and(opens_parameters)
+    {
         return Some(Binding::Parameter);
     }
     if is_mut || previous == "ref" || next == "@" {
@@ -875,15 +905,19 @@ fn skip_angles(tokens: &[Token<'_>], close: usize) -> Option<usize> {
     None
 }
 
-/// Index of the innermost `{` still open at `i`.
+/// Index of the innermost `{` still open at `i`, unless a `(` or `[` is opened after it.
 fn enclosing_brace(tokens: &[Token<'_>], i: usize) -> Option<usize> {
+    enclosing_bracket(tokens, i).filter(|open| tokens[*open].text == "{")
+}
+
+/// Index of the innermost bracket of any kind still open at `i`.
+fn enclosing_bracket(tokens: &[Token<'_>], i: usize) -> Option<usize> {
     let mut depth = 0;
     for at in (0..i).rev() {
         match tokens[at].text {
             "}" | ")" | "]" => depth += 1,
             "{" | "(" | "[" if depth > 0 => depth -= 1,
-            "{" => return Some(at),
-            "(" | "[" => return None,
+            "{" | "(" | "[" => return Some(at),
             _ => {}
         }
     }

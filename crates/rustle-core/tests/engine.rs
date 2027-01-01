@@ -749,10 +749,15 @@ fn references_to_fields_in_shorthand_and_through_aliases() {
          fn e() { Short { id: 1 }; }\n\
          fn f(id: u8) { Bar { id }; }\n\
          fn g(id: Foo) -> Foo { id }\n\
-         fn h(id: &Foo) -> &Foo { id }\n",
+         fn h(id: &Foo) -> &Foo { id }\n\
+         impl Foo { fn i(id: Self) -> Self { id } }\n\
+         impl Foo { fn j(id: u8) -> Self { Self { id } } }\n",
     )])
     .index();
-    assert_eq!(use_lines(&engine, "Foo::id"), (vec![4, 5, 6, 7, 8], vec![]));
+    assert_eq!(
+        use_lines(&engine, "Foo::id"),
+        (vec![4, 5, 6, 7, 8, 13], vec![])
+    );
     assert_eq!(use_lines(&engine, "Bar::id"), (vec![9], vec![]));
 }
 
@@ -785,6 +790,27 @@ fn local_variables_are_not_uses_of_a_function() {
         use_lines(&engine, "count"),
         (vec![4, 5, 6, 12, 15, 16, 17, 18], vec![10])
     );
+}
+
+#[test]
+fn variables_of_other_functions_do_not_hide_a_function() {
+    let engine = Project::new(&[(
+        "src/lib.rs",
+        "pub const fn count() -> usize { 1 }\n\
+         fn a(count: u8) {}\n\
+         pub const N: usize = count();\n\
+         fn b(count: u8) { const N: usize = count(); }\n\
+         fn c(count: u8) {}\n\
+         struct D([u8; count()]);\n\
+         fn e(count: u8) {}\n\
+         mod m { use super::*; static S: usize = count(); }\n\
+         fn f(call: fn(count: u8)) { count(); }\n\
+         fn g(count: u8, x: [u8; 4]) -> [u8; 4] { drop(count); x }\n\
+         fn h<const M: usize>(count: u8) { if true { drop(count); } drop(count); }\n\
+         fn i(count: u8) { let n = const { 1 }; drop(count); }\n",
+    )])
+    .index();
+    assert_eq!(use_lines(&engine, "count"), (vec![3, 4, 6, 8, 9], vec![]));
 }
 
 #[test]
